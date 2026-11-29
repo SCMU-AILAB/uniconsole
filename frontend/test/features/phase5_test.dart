@@ -67,7 +67,7 @@ void main() {
       await tester.tap(find.widgetWithText(DestructiveButton, '远程趴下').last);
       await settle(tester);
       expect(
-        container.read(mockWorldProvider).fleet.robot('go2-03')!.estop,
+        container.read(mockWorldProvider).fleet.robot('robot-03')!.estop,
         isTrue,
       );
       expect(find.text('Charlie 已远程趴下'), findsOneWidget);
@@ -267,9 +267,9 @@ void main() {
       await settle(tester);
       final world = container.read(mockWorldProvider);
       // Foxtrot 正在升级（作为灰度），Bravo 排队；Echo 在联调会话中，等任务结束。
-      expect(world.maintenance.status('go2-02')!.state, FirmwareState.queued);
+      expect(world.maintenance.status('robot-02')!.state, FirmwareState.queued);
       expect(
-        world.maintenance.status('g1-01')!.state,
+        world.maintenance.status('robot-07')!.state,
         FirmwareState.waitingTask,
       );
       expect(find.text('排队中 · 等待灰度设备自检通过'), findsOneWidget);
@@ -296,7 +296,10 @@ void main() {
       );
 
       await tapText(tester, 'ERROR');
-      expect(find.text('motor[RL_calf] temp 68.2C > 60.0C'), findsOneWidget);
+      expect(
+        find.text('motor[rear_left_calf] temp 68.2C > 60.0C'),
+        findsOneWidget,
+      );
       expect(find.text('gait.switch(low_speed) ok'), findsNothing);
       await close(tester);
     });

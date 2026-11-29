@@ -57,7 +57,7 @@ class MockMissionRepository implements MissionRepository {
         mapId: mapId,
         // 新任务默认由该地图上的巡检设备执行，之后可在排期里改。
         assignee: MissionAssignee.device(
-          map(mapId)?.devicePositions.keys.firstOrNull ?? 'go2-02',
+          map(mapId)?.devicePositions.keys.firstOrNull ?? 'robot-02',
         ),
         schedule: '未排期',
         state: MissionState.paused,

@@ -6,7 +6,8 @@ import random
 import time
 from typing import Any
 
-from ..protocol import Pose, Telemetry
+from ..config import Settings
+from ..protocol import NON_MOTION_ACTIONS, Pose, Telemetry
 from .base import AdapterError, RobotBackend
 
 MODES = {"stand", "down", "balance", "walk", "stairs", "damp", "recovery"}
@@ -24,10 +25,15 @@ NAV_SPEED = 1.0
 NAV_MAX_SECS = 3.0
 
 
-class MockBackend(RobotBackend):
-    capabilities = ("move", "mode", "speed", "action", "telemetry")
+def create(settings: Settings) -> RobotBackend:
+    return MockBackend(settings.model or "Simulated Robot")
 
-    def __init__(self, model: str = "Unitree Go2 EDU (mock)") -> None:
+
+class MockBackend(RobotBackend):
+    capabilities = ("move", "mode", "speed", "action", "skills", "telemetry", "pointcloud")
+    default_estop_mode = "damp"
+
+    def __init__(self, model: str = "Simulated Robot") -> None:
         self._model = model
         self._v = (0.0, 0.0, 0.0)
         self._pose = Pose()
@@ -44,7 +50,10 @@ class MockBackend(RobotBackend):
         return {"model": self._model, "firmware": "mock-1.0", "sn": "MOCK-0001", "ip": "127.0.0.1"}
 
     def skills(self) -> list[dict[str, Any]]:
-        return [{"name": k, "description": v, "tags": [], "motion": True} for k, v in SKILLS.items()]
+        return [
+            {"name": k, "description": v, "tags": [], "motion": k not in NON_MOTION_ACTIONS}
+            for k, v in SKILLS.items()
+        ]
 
     def sensors(self) -> dict[str, Any]:
         return {
@@ -54,8 +63,8 @@ class MockBackend(RobotBackend):
                 {"name": "深度", "detail": "640×480 · 15 fps", "health": "ok", "hz": 15},
             ],
             "topics": [
-                {"name": "/utlidar/cloud", "detail": "PointCloud2", "health": "ok", "hz": 10},
-                {"name": "/sportmodestate", "detail": "SportModeState", "health": "ok", "hz": 50},
+                {"name": "/lidar/points", "detail": "模拟点云", "health": "ok", "hz": 5},
+                {"name": "/motion/state", "detail": "模拟运动状态", "health": "ok", "hz": 10},
             ],
         }
 

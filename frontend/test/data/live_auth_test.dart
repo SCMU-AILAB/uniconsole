@@ -19,7 +19,7 @@ void main() {
     'color': '#FF2D55',
     'expires_at': null,
     'disabled': false,
-    'granted_device_ids': ['go2-01'],
+    'granted_device_ids': ['robot-01'],
     'video_only': false,
     'guest_link': false,
     'online': true,

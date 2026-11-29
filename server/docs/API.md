@@ -40,7 +40,7 @@
 |---|---|
 | role | admin · owner · user · viewer |
 | device status | online · busy · alert · charging · offline |
-| device kind | dog · humanoid |
+| device kind | dog（四足） · humanoid（人形） · wheeled（轮式） · other（其他） |
 | alert severity / state | critical · warning · info / open · doing · closed |
 | formation | line · column · v · grid |
 | mission state | running · scheduled · paused |
@@ -121,7 +121,7 @@ Member = {
   "color": "#FF2D55",            // 头像颜色 #RRGGBB
   "expires_at": null,            // null = 长期
   "disabled": false,
-  "granted_device_ids": ["go2-01"],   // 被授权的设备（不含自己管理的，那些看 devices.owner_id）
+  "granted_device_ids": ["robot-01"],   // 被授权的设备（不含自己管理的，那些看 devices.owner_id）
   "video_only": false, "guest_link": false,
   "online": true,                // 当前有前端连接着 /api/v1/ws
   "last_seen": "…",              // 最近一次登录 / 断开实时连接的时间
@@ -181,8 +181,8 @@ Member = {
 
 ```json
 {
-  "id": "go2-01", "name": "Alpha", "code": "GO2-01", "model": "Unitree Go2 EDU", "kind": "dog",
-  "sn": "GO2E-24A0137", "firmware": "v1.1.7", "ip": "192.168.123.161", "group_id": "patrol",
+  "id": "robot-01", "name": "Alpha", "code": "ROBOT-01", "model": "Patrol R1", "kind": "dog",
+  "sn": "R1-24A0137", "firmware": "v1.1.7", "ip": "192.168.123.161", "group_id": "patrol",
   "owner_id": "…", "status": "busy", "location": "B 区 · 2 号走廊", "current_task": "巡检路线 B-2",
   "last_seen_at": "…", "created_at": "…", "updated_at": "…",
   "meta": {
@@ -207,10 +207,12 @@ Member = {
 
 ```json
 {"lidar": "4D LiDAR · 360°×90° · 21,600 点/秒 · 10 Hz",
- "cameras": [{"name": "前置 RGB", "detail": "1280×720 · 30 fps", "health": "ok|degraded|idle", "hz": 30}],
- "topics":  [{"name": "/utlidar/cloud", "detail": "PointCloud2", "health": "ok", "hz": 10}],
+ "cameras": [{"id": "mast", "name": "桅杆相机", "detail": "1280×720 · 30 fps", "health": "ok|degraded|idle", "hz": 30}],
+ "topics":  [{"name": "/lidar/points", "detail": "PointCloud2", "health": "ok", "hz": 10}],
  "online": true}
 ```
+
+设备通过 hello 上报 `meta.capabilities` 和 `meta.sensors`。声明 `webrtc` 时，可播放的相机提供稳定的 `id`，按上报顺序选择默认相机。设备的 `model` 是注册时填写的显示值，`kind` 表示设备形态。
 
 `command`（`kind` 区分）：
 
@@ -240,14 +242,14 @@ Member = {
 
 ```json
 Lease = {
-  "device_id": "go2-01",
+  "device_id": "robot-01",
   "holder_kind": "user|task|session",
   "holder_id": "…",            // 按 holder_kind：成员 id / 任务 id / 联调会话 id
   "source": "单机操控",          // 或「联调会话 · 展厅迎宾」「单机 · 由 Kanade 转交」
   "acquired_at": "…",          // 「已控制 41 分钟」
   "expires_at": "… | null",    // 联调会话 / 任务持有时为 null
   "queue": [{"id": "…", "user_id": "…", "reason": "调试步态", "expected_secs": 900,
-             "state": "pending", "created_at": "…", "device_id": "go2-01", "decided_by": null, "decided_at": null}]
+             "state": "pending", "created_at": "…", "device_id": "robot-01", "decided_by": null, "decided_at": null}]
 }
 ```
 
@@ -275,11 +277,11 @@ Lease = {
 FleetSession = {
   "id": "uuid", "number": 12, "title": "展厅迎宾",          // 界面显示「联调会话 #12」
   "initiator_id": "…", "started_at": "… | null",
-  "device_ids": ["go2-05", "go2-06"], "leader_id": "go2-05",  // 第一台是领队
+  "device_ids": ["robot-05", "robot-06"], "leader_id": "robot-05",  // 第一台是领队
   "formation": "line|column|v|grid", "spacing": 1.2, "preset_id": "… | null",
   "control_mode": "领队-跟随", "clock_sync": "PTP · 局域网", "lost_link_action": "原地趴下",
   "clock_skew_ms": null,                                      // 未接入 PTP 统计前为 null
-  "timeline": [{"device_id": "go2-05", "start_ms": 0, "end_ms": 2000, "action": "站立", "kind": "pose|move|act",
+  "timeline": [{"device_id": "robot-05", "start_ms": 0, "end_ms": 2000, "action": "站立", "kind": "pose|move|act",
                 "command": null}],                            // command 可选：协议 Command 对象，填了就不再按 action 翻译
   "timeline_length_ms": 16000,                                // 服务端按 timeline 的最大 end_ms 计算
   "playback_started_at": "… | null",                          // 时间轴播放中：播放头 = now - playback_started_at
@@ -287,7 +289,7 @@ FleetSession = {
   "active": true, "paused": false, "created_at": "…", "updated_at": "…"
 }
 Receipt = {"label": "同步站立", "sent_at": "…", "schedule_offset_ms": 200,
-           "acks": [{"device_id": "go2-05", "ok": true, "latency_ms": 22, "error": null, "message": null}]}
+           "acks": [{"device_id": "robot-05", "ok": true, "latency_ms": 22, "error": null, "message": null}]}
 ```
 
 | 方法 | 路径 | 说明 |
@@ -365,7 +367,7 @@ Receipt = {"label": "同步站立", "sent_at": "…", "schedule_offset_ms": 200,
 ```json
 Alert = {
   "id": "uuid", "severity": "critical|warning|info", "state": "open|doing|closed",
-  "title": "电机过热", "device_id": "go2-03", "rule_id": "… | null",
+  "title": "电机过热", "device_id": "robot-03", "rule_id": "… | null",
   "metric": "max_motor_temp", "metric_label": "电机最高温度（°C）", "threshold": 60, "peak": 68,
   "location": "C 区 · 仓库",            // 触发时设备的位置
   "assignee_id": "… | null",           // 处理人
@@ -427,14 +429,14 @@ Map = {"id": "b2", "name": "B 区 · 巡检层", "short_name": "B 区巡检层",
        "areas": [{"polygon": [[x, y], …], "label": "仓库", "outline": false}],   // outline=true 为外墙，只画边线
        "chargers": [[x, y]]}
 Mission = {"id": "uuid", "name": "B 区巡检", "map_id": "b2",
-           "assignee": {"device_id": "go2-03", "backup_device_id": "go2-04"},   // 或 {"preset_id": "showroom"}
+           "assignee": {"device_id": "robot-03", "backup_device_id": "robot-04"},   // 或 {"preset_id": "showroom"}
            "schedule": "每天 09:00、14:00",       // 给人看的字符串
            "state": "running|scheduled|paused", "completed": 3, "loop": true,
            "waypoints": [{"name": "P1 · 配电柜", "x": 10.5, "y": 6.2, "yaw": 1.57, "stay_secs": 30, "retries": 2,
                           "actions": [{"name": "拍照", "detail": "前置相机 · 存档"},
                                       {"name": "挥手", "detail": "", "skill": "hello", "params": {}}]}],   // 带 skill 的动作到达后执行
            "created_by": "…", "created_at": "…", "updated_at": "…"}
-ScheduleEntry = {"id": 1, "device_id": "go2-01", "start": "…", "end": "…", "label": "B 区巡检",
+ScheduleEntry = {"id": 1, "device_id": "robot-01", "start": "…", "end": "…", "label": "B 区巡检",
                  "kind": "run|charge|other", "mission_id": "… | null"}
 ```
 
@@ -467,14 +469,14 @@ ScheduleEntry = {"id": 1, "device_id": "go2-01", "start": "…", "end": "…", "
 - **停止**：`PATCH {state: "paused" | "scheduled"}` 或删除任务时立即停止设备并释放控制权，`completed` 保留（暂停后再运行会从断点继续）。
   急停、设备掉线、控制权被收回 / 被占用、没有可用设备时，任务自动变为 `paused`，设备事件和审计里写明原因，并给任务创建者发 `notice`。
 - 服务重启后，`running` 的任务从 `completed` 处继续。
-- 机器人端需要提供 `navigate_to` 技能（模拟机器人已提供；Go2Agent 尚未提供，真机上会回执失败 → 重试 → 跳过并告警）。
+- 机器人适配器需要提供 `navigate_to` 技能。设备缺少该技能时，执行失败后会重试，再跳过并告警。
 
 ### 录制与回放（Replay.dc.html）
 
 当前录制内容 = 服务端持久化的 **1 Hz 遥测 + 指令日志**；视频、点云需要机器人端录制，暂不包含。
 
 ```json
-Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["go2-03"], "start": "…", "end": "…",
+Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["robot-03"], "start": "…", "end": "…",
              "size_bytes": 81920, "tags": ["alert|patrol|fleet|manual"],
              "tracks": [{"kind": "joints|commands", "segments": [[0.0, 0.4], [0.5, 1.0]]}],   // 有数据的时间段，0–1
              "events": [{"offset_ms": 12000, "label": "电机过热", "tone": "critical"}],
@@ -505,7 +507,7 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["go2-0
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | /firmware | `[{device_id, current, target, state, progress, error}]`；`state` 目前只会是 `latest · available · waiting_online` |
-| GET / PUT | /firmware/release | `{latest: {"Unitree Go2 EDU": "v1.1.8"}, agent_version, notes: []}`（PUT 仅管理员） |
+| GET / PUT | /firmware/release | `{latest: {"Patrol R1": "v1.1.8"}, agent_version, notes: []}`（PUT 仅管理员） |
 | POST | /firmware/upgrade · /firmware/schedule | → **501**（需要机器人端 OTA） |
 | POST | /devices/{id}/rollback · /reboot · /terminal | → **501** |
 | POST | /diagnostics | `{device_ids}`（1–50 台，需要「固件升级与远程终端」权限）→ `{url, filename, expires_at}`：服务端诊断包的签名下载链接 |
@@ -526,7 +528,7 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["go2-0
 - `say` 不是运动指令（服务端 `Command::is_motion`、机器人端 `is_motion` 一致）：不需要控制权，急停中也可以播报。
 - 权限：对设备有「申请 / 持有控制权」权限（观察者不能播报，使用者只能播报给被授权的设备）；无权限、离线、机器人失败的设备列在 `failed`。
   全部无权限时 403；`text` 为 1–200 字，否则 400。写审计。
-- 按住说话（双向实时音频）走 WebRTC 音频轨，见 §4。模拟机器人提供 `say`；Go2Agent 端尚未注册该技能（会进 `failed`）。
+- 按住说话（双向实时音频）走 WebRTC 音频轨，见 §4。文字播报调用适配器提供的 `say` 技能，缺少技能的设备出现在 `failed` 中。
 
 ### 智能体（独立服务，服务端鉴权与转发）
 
@@ -574,15 +576,15 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["go2-0
 **上行**
 
 ```json
-{"type": "subscribe", "device_ids": ["go2-01"]}   // 空数组 = 全部可见设备
-{"type": "unsubscribe", "device_ids": ["go2-01"]}
-{"type": "move", "device_id": "go2-01", "vx": 0.6, "vy": 0, "wz": -0.15}
-{"type": "stop", "device_id": "go2-01"}
-{"type": "pointcloud", "device_id": "go2-01", "enable": true}   // 开关点云二进制流（默认关）
+{"type": "subscribe", "device_ids": ["robot-01"]}   // 空数组 = 全部可见设备
+{"type": "unsubscribe", "device_ids": ["robot-01"]}
+{"type": "move", "device_id": "robot-01", "vx": 0.6, "vy": 0, "wz": -0.15}
+{"type": "stop", "device_id": "robot-01"}
+{"type": "pointcloud", "device_id": "robot-01", "enable": true}   // 开关点云二进制流（默认关）
 {"type": "ping", "nonce": 1}
-{"type": "webrtc_offer", "device_id": "go2-01", "session_id": "<前端生成的 UUID>", "sdp": "…", "streams": ["front", "depth"]}
-{"type": "webrtc_ice", "device_id": "go2-01", "session_id": "…", "candidate": {…}}
-{"type": "webrtc_close", "device_id": "go2-01", "session_id": "…"}
+{"type": "webrtc_offer", "device_id": "robot-01", "session_id": "<前端生成的 UUID>", "sdp": "…", "streams": ["mast"]}
+{"type": "webrtc_ice", "device_id": "robot-01", "session_id": "…", "candidate": {…}}
+{"type": "webrtc_close", "device_id": "robot-01", "session_id": "…"}
 ```
 
 摇杆按 10–20 Hz 发送 `move`；松开后停止发送即可——机器人端看门狗 300 ms 内自动停止，
@@ -595,7 +597,7 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["go2-0
 **下行**（`type` 区分；带 `device_id` 的事件按订阅过滤，急停 / 全局事件全部推送）
 
 ```json
-{"type": "telemetry", "device_id": "go2-01", "latency_ms": 18, "ts": "…", "battery": 86,   // 可能为 null
+{"type": "telemetry", "device_id": "robot-01", "latency_ms": 18, "ts": "…", "battery": 86,   // 可能为 null
  "vx": 0.6, "vy": 0, "wz": -0.15, "roll": 0, "pitch": 0, "yaw": 1.2,
  "joint_temps": [[41,44,46],[40,43,45],[42,47,52],[39,42,44]],   // FL FR RL RR × hip thigh calf
  "foot_forces": [80,82,79,85], "voltage": 25.1, "current": 3.2,
@@ -605,7 +607,7 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["go2-0
 {"type": "lease_changed", "device_id": "…", "lease": Lease | null, "queue_len": 1}   // lease 含完整 queue
 {"type": "lease_requested", "device_id": "…", "request_id": "…", "requester": "林悦"}
 {"type": "command_ack", "device_id": "…", "cmd_id": "…", "ok": true, "error": null}
-{"type": "estop", "device_id": null | "go2-01", "active": true, "by": "Kanade"}
+{"type": "estop", "device_id": null | "robot-01", "active": true, "by": "Kanade"}
 {"type": "alert", "alert_id": "…", "device_id": "…", "severity": "critical", "title": "电机过热", "state": "open"}
 {"type": "robot_event", "device_id": "…", "level": "warning", "code": "fall", "message": "…"}
 {"type": "device_event", "device_id": "…", "event": {"at": "…", "text": "Kanade 获得控制权", "tone": "info"}}
@@ -620,8 +622,8 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["go2-0
 
 **点云二进制帧**（`pointcloud` 开启后，约 5–10 Hz）：
 `[device_id 长度 u8][device_id UTF-8][ts i64 LE，毫秒][N × (f32 x, f32 y) LE]`，单位米，机器人坐标系 +y 朝前、+x 朝右。
-Go2 实机目前每秒最多 5 帧、每帧最多 6000 点。遥测 `extra.lidar.source` 区分 `pointcloud` 与
-`height_map`；后者为高程图障碍投影。前端对同设备共享订阅，最后一个观看者离开时关闭，断线或 2 秒无帧清空。
+机器人代理最多每秒发送 5 帧。适配器可在遥测 `extra.lidar.source` 中标注 `pointcloud` 或
+`height_map`（高程图障碍投影）。前端对同设备共享订阅，最后一个观看者离开时关闭，断线或 2 秒无帧清空。
 WebSocket 写出与消息接收独立：可靠事件优先，点云只保留一个待发帧，满时丢帧；
 单次写出超过 2 秒或可靠队列溢出会断开连接并执行原有断线停止，避免慢客户端无限积压。
 
@@ -671,9 +673,12 @@ server → zones {zones: [{id, map_id, name, zone_type, polygon, speed_limit_mps
 
 急停指令 `{"kind":"estop","drill":true}` 是**演练**：机器人走一遍急停链路并回执，但不驱动硬件、不进入急停状态。
 
-`hello.skills` 是机器人端可执行的技能目录（Go2 后端为 Go2Agent 注册的 44 个技能），服务器存入
+`hello.skills` 是机器人适配器公布的技能目录，服务器存入
 `devices.meta.skills`；前端用它渲染动作按钮，并用 `{"kind":"action","name":"<技能名>","params":{…}}` 下发。
-参数校验由 Go2Agent 完成，失败原因经 `ack.error` 返回。
+参数由适配器校验，失败原因经 `ack.error` 返回。
+技能可附可选的 `control` 元数据，例如 `{"role":"obstacle_avoidance","interaction":"button"}`。
+操控页按 `role` 选择控件，按技能的 `name` 下发。在已支持的辅助角色中，`button` 不带参数，
+`toggle` 传入 `{"on":true|false}`。
 
 服务器超过 `heartbeat_timeout_ms`（默认 1500 ms）收不到任何消息即判定离线。
 机器人端断线即停止运动，并以 1 s → 30 s 指数退避重连。
@@ -699,9 +704,10 @@ offer 转发给机器人时附带同一份。
   `username = "<过期 Unix 时间>:<成员 id>"`，`credential = base64(HMAC-SHA1(TURN_SECRET, username))`，
   有效期 `TURN_TTL_SECS`（默认 12 小时）。前端在 `expires_at` 之前重新获取即可。
 
-Go2 机器人端使用 Go2Agent `perception.go2_front` 采集前置相机，通过 aiortc 推流。
-安装 `video` 可选依赖并设置 `VIDEO_ENABLED=1` 后声明 `webrtc`，目前支持 `streams: ["front"]`，
-默认 640×360、10 帧/秒、最多两个观看会话。answer 的 SDP 包含已收集的 ICE candidate；
+机器人适配器提供相机帧，代理通过 aiortc 推流。每个 `streams` 列表可指定一路已上报的相机 ID，
+空列表使用首个有 ID 的相机，旧代理缺少 ID 时沿用 `front`。同一路相机的观看者共享采集和解码。
+安装 `video` 可选依赖并设置 `VIDEO_ENABLED=1`。默认视频宽度 640、每秒最多 10 帧、最多两个观看会话。
+answer 的 SDP 包含已收集的 ICE candidate。
 客户端可发送 trickle ICE。客户端重试应使用新的 `session_id`，狗端会关闭重复使用的会话。
 缺失相机、失帧或协商失败通过 `webrtc_close.reason` 返回；视频不包含音频，也不需要控制权租约。
 公网 TURN 已部署到 `1.13.195.109:3478`，后端优先提供 TCP 中继以适配受限 UDP 网络。

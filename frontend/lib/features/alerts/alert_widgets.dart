@@ -41,7 +41,7 @@ String eventTime(DateTime t, DateTime now) {
       : alertTime(t, now);
 }
 
-/// 「Charlie · GO2-03」。
+/// 「Charlie · ROBOT-03」。
 String alertDevice(WidgetRef ref, Alert a) {
   final d = ref.watch(deviceProvider(a.deviceId));
   return d == null ? a.deviceId : '${d.name} · ${d.code}';

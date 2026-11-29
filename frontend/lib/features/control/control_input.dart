@@ -124,7 +124,9 @@ class ControlInput extends Notifier<ControlInputState> {
       if (next.value != false) halt();
     });
     ref.listen(deviceProvider(deviceId), (_, device) {
-      if (device?.status.isOnline != true) halt();
+      if (device == null || !device.status.isOnline || !device.supportsMove) {
+        halt();
+      }
     });
     ref.listen(controlConnectionProvider, (_, next) {
       if (next.value != true) halt();

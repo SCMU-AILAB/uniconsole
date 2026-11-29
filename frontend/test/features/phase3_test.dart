@@ -107,13 +107,13 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.descendant(of: inspector, matching: find.text('GO2E-24A0166')),
+        find.descendant(of: inspector, matching: find.text('Q4-24A0166')),
         findsOneWidget,
       );
       expect(
         find.descendant(
           of: inspector,
-          matching: find.text('左后腿 RL_calf 电机温度超过阈值'),
+          matching: find.text('左后腿 rear_left_calf 电机温度超过阈值'),
         ),
         findsOneWidget,
       );
@@ -136,14 +136,14 @@ void main() {
     testWidgets('摇杆发送 move，设备开始移动；松开 300 ms 后发送 stop（§8.4）', (tester) async {
       final container = await open(
         tester,
-        location: Routes.control('go2-02'),
+        location: Routes.control('robot-02'),
         settle: false,
       );
       // Bravo 空闲：先申请控制权。
       await tester.tap(find.bySemanticsLabel('申请控制权').first);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      expect(container.read(holdsLeaseProvider('go2-02')), isTrue);
+      expect(container.read(holdsLeaseProvider('robot-02')), isTrue);
 
       final stick = find.bySemanticsLabel(RegExp('^移动摇杆'));
       final center = tester.getCenter(stick);
@@ -153,40 +153,40 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
       }
       expect(
-        container.read(telemetryProvider('go2-02')).value!.vx,
+        container.read(telemetryProvider('robot-02')).value!.vx,
         greaterThan(0.2),
       );
 
       await gesture.up();
       await tester.pump(const Duration(milliseconds: 100));
-      var log = container.read(commandLogProvider('go2-02')).value!;
+      var log = container.read(commandLogProvider('robot-02')).value!;
       expect(
         log.first.text,
-        isNot(contains('StopMove')),
+        isNot(contains('stop()')),
         reason: '松开后 300 ms 内还不发 stop',
       );
       await tester.pump(const Duration(milliseconds: 300));
-      log = container.read(commandLogProvider('go2-02')).value!;
-      expect(log.first.text, contains('StopMove'));
+      log = container.read(commandLogProvider('robot-02')).value!;
+      expect(log.first.text, contains('stop()'));
       await close(tester);
     });
 
     testWidgets('键盘 W 前进；空格急停后运动控件全部禁用，「趴下」同样禁用', (tester) async {
       final container = await open(
         tester,
-        location: Routes.control('go2-01'),
+        location: Routes.control('robot-01'),
         settle: false,
       );
       await tester.sendKeyDownEvent(LogicalKeyboardKey.keyW);
       await tester.pump(const Duration(milliseconds: 200));
-      expect(container.read(controlInputProvider('go2-01')).move.dy, 1);
+      expect(container.read(controlInputProvider('robot-01')).move.dy, 1);
       await tester.sendKeyUpEvent(LogicalKeyboardKey.keyW);
       await tester.pump(const Duration(milliseconds: 400));
 
       await tester.sendKeyEvent(LogicalKeyboardKey.space);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      expect(container.read(estopProvider('go2-01')).value, isTrue);
+      expect(container.read(estopProvider('robot-01')).value, isTrue);
       expect(find.textContaining('已触发急停'), findsOneWidget);
       final stick = tester.widget<Joystick>(
         find.byWidgetPredicate(
@@ -207,31 +207,31 @@ void main() {
       // 再按一次空格解除。
       await tester.sendKeyEvent(LogicalKeyboardKey.space);
       await tester.pump(const Duration(milliseconds: 400));
-      expect(container.read(estopProvider('go2-01')).value, isFalse);
+      expect(container.read(estopProvider('robot-01')).value, isFalse);
       await close(tester);
     });
 
     testWidgets('窗口失去焦点后清空按键并停止，恢复焦点不重放输入', (tester) async {
       final container = await open(
         tester,
-        location: Routes.control('go2-01'),
+        location: Routes.control('robot-01'),
         settle: false,
       );
       await tester.sendKeyDownEvent(LogicalKeyboardKey.keyW);
       await tester.pump(const Duration(milliseconds: 100));
-      expect(container.read(controlInputProvider('go2-01')).active, true);
+      expect(container.read(controlInputProvider('robot-01')).active, true);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await tester.pump();
-      expect(container.read(controlInputProvider('go2-01')).active, false);
+      expect(container.read(controlInputProvider('robot-01')).active, false);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump(const Duration(milliseconds: 300));
-      expect(container.read(controlInputProvider('go2-01')).active, false);
+      expect(container.read(controlInputProvider('robot-01')).active, false);
       await tester.sendKeyUpEvent(LogicalKeyboardKey.keyW);
       await close(tester);
     });
 
     testWidgets('没有控制权：只读提示，申请后进入排队（§8.2）', (tester) async {
-      await open(tester, location: Routes.control('go2-03'), settle: false);
+      await open(tester, location: Routes.control('robot-03'), settle: false);
       expect(find.text('你没有控制权 · 当前为只读观看'), findsOneWidget);
       expect(find.text('只读 · 周明 持有控制权'), findsOneWidget);
       final stick = tester.widget<Joystick>(
@@ -249,7 +249,7 @@ void main() {
     });
 
     testWidgets('持有控制权时显示租约倒计时', (tester) async {
-      await open(tester, location: Routes.control('go2-01'), settle: false);
+      await open(tester, location: Routes.control('robot-01'), settle: false);
       expect(
         find.textContaining(RegExp(r'你持有控制权 · 租约 \d+:\d{2} 后自动续期')),
         findsOneWidget,
@@ -260,7 +260,7 @@ void main() {
     testWidgets('移动端横屏操控：全屏无标签栏，圆形 STOP', (tester) async {
       await open(
         tester,
-        location: Routes.control('go2-01'),
+        location: Routes.control('robot-01'),
         width: 844,
         height: 390,
         settle: false,
@@ -269,7 +269,7 @@ void main() {
       await close(tester);
       await open(
         tester,
-        location: Routes.control('go2-01'),
+        location: Routes.control('robot-01'),
         width: 390,
         height: 844,
         settle: false,
@@ -301,12 +301,12 @@ void main() {
 
   group('感知中心', () {
     testWidgets('点云、四路摄像头、话题健康；暂停画面冻结时间戳', (tester) async {
-      await open(tester, location: Routes.sensors('go2-01'), settle: false);
+      await open(tester, location: Routes.sensors('robot-01'), settle: false);
       expect(find.text('激光雷达 · 点云'), findsOneWidget);
       expect(find.text('前置 RGB'), findsOneWidget);
       expect(find.text('此相机尚未接入视频'), findsNWidgets(4));
       expect(find.text('LIVE'), findsNothing);
-      expect(find.text('rt/odom'), findsOneWidget);
+      expect(find.text('/localization/odom'), findsOneWidget);
 
       await tester.tap(find.bySemanticsLabel('暂停画面'));
       await tester.pump();
@@ -320,7 +320,7 @@ void main() {
     });
 
     testWidgets('离线设备：提示离线，不报错', (tester) async {
-      await open(tester, location: Routes.sensors('h1-01'), settle: false);
+      await open(tester, location: Routes.sensors('robot-08'), settle: false);
       expect(find.text('Golf 离线 · 没有实时传感器数据'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await close(tester);
@@ -331,9 +331,9 @@ void main() {
     testWidgets('第 3 阶段页面在 ${width.toInt()} 宽下无溢出', (tester) async {
       for (final loc in [
         Routes.devices,
-        Routes.device('go2-01'),
-        Routes.control('go2-01'),
-        Routes.sensors('go2-01'),
+        Routes.device('robot-01'),
+        Routes.control('robot-01'),
+        Routes.sensors('robot-01'),
       ]) {
         await open(tester, location: loc, width: width, settle: false);
         expect(tester.takeException(), isNull, reason: loc);

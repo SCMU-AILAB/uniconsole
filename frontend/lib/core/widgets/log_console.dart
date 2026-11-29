@@ -14,7 +14,7 @@ class LogLine {
     this.source,
   });
 
-  /// 终端命令行：`prompt` 形如 `unitree@go2-01:~`，[message] 为命令。
+  /// 终端命令行：`prompt` 形如 `operator@robot-01:~`，[message] 为命令。
   const LogLine.command(this.prompt, this.message)
     : time = null,
       level = LogLevel.normal,

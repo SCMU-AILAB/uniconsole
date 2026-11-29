@@ -35,11 +35,17 @@ class FakeSignaling implements CameraSignaling {
     String sessionId,
   ) => events.stream.where((e) => e['session_id'] == sessionId);
   @override
-  void cameraOffer(String deviceId, String sessionId, String sdp) => sent.add({
+  void cameraOffer(
+    String deviceId,
+    String sessionId,
+    String sdp, {
+    required String streamId,
+  }) => sent.add({
     'type': 'offer',
     'device_id': deviceId,
     'session_id': sessionId,
     'sdp': sdp,
+    'streams': [streamId],
   });
   @override
   void cameraIce(
@@ -117,7 +123,12 @@ void main() {
   setUp(() {
     signaling = FakeSignaling();
     peer = FakePeer();
-    session = CameraSession(signaling: signaling, deviceId: 'go2', peer: peer);
+    session = CameraSession(
+      signaling: signaling,
+      deviceId: 'robot-01',
+      streamId: 'mast-rear',
+      peer: peer,
+    );
   });
   tearDown(() async {
     await session.close();
@@ -130,7 +141,8 @@ void main() {
     await flush();
     expect(peer.iceServers, signaling.servers);
     expect(signaling.sent.map((e) => e['type']), ['offer', 'ice']);
-    expect(signaling.sent.first['device_id'], 'go2');
+    expect(signaling.sent.first['device_id'], 'robot-01');
+    expect(signaling.sent.first['streams'], ['mast-rear']);
     expect(session.phase, CameraPhase.connecting);
     signaling.emit(session, {
       'type': 'webrtc_ice',
@@ -228,7 +240,8 @@ void main() {
       session.dispose();
       session = CameraSession(
         signaling: signaling,
-        deviceId: 'go2',
+        deviceId: 'robot-01',
+        streamId: 'mast-rear',
         peer: peer,
         connectTimeout: const Duration(milliseconds: 10),
       );
@@ -243,38 +256,45 @@ void main() {
   );
 
   testWidgets(
-    'background and page disposal close; resume creates a fresh session',
+    'stream changes, background and exit close the active viewing session',
     (tester) async {
       final peers = <FakePeer>[];
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: AppTheme.dark(),
-          home: CameraPlayer(
-            signaling: signaling,
-            deviceId: 'go2',
-            online: true,
-            connected: true,
-            peerFactory: () {
-              final peer = FakePeer();
-              peers.add(peer);
-              return peer;
-            },
-          ),
+      Widget player(String streamId) => MaterialApp(
+        theme: AppTheme.dark(),
+        home: CameraPlayer(
+          signaling: signaling,
+          deviceId: 'robot-01',
+          streamId: streamId,
+          online: true,
+          connected: true,
+          peerFactory: () {
+            final peer = FakePeer();
+            peers.add(peer);
+            return peer;
+          },
         ),
       );
+      await tester.pumpWidget(player('front'));
       await tester.pump();
       expect(signaling.sent.where((e) => e['type'] == 'offer').length, 1);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pumpWidget(player('mast-rear'));
       await tester.runAsync(flush);
       await tester.pump();
       expect(peers.first.calls.last, 'dispose');
+      expect(signaling.sent.lastWhere((e) => e['type'] == 'offer')['streams'], [
+        'mast-rear',
+      ]);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.runAsync(flush);
+      await tester.pump();
+      expect(peers.last.calls.last, 'dispose');
       expect(signaling.sent.last['type'], 'close');
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
       final offers = signaling.sent.where((e) => e['type'] == 'offer').toList();
-      expect(offers.length, 2);
-      expect(offers.first['session_id'], isNot(offers.last['session_id']));
+      expect(offers.length, 3);
+      expect(offers[1]['session_id'], isNot(offers.last['session_id']));
       await tester.pumpWidget(const SizedBox());
       await tester.runAsync(flush);
       await tester.pump();

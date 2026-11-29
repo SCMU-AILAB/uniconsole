@@ -371,9 +371,9 @@ mod tests {
             rule(ZoneType::Ban, SQUARE, "全部设备", "全天", ""),
             rule(ZoneType::Slow, BIG, "全部设备", "全天", "限速 0.5 m/s"),
         ];
-        let v = judge(&zones, &["go2-01"], "b2", 1.0, 1.0, noon());
+        let v = judge(&zones, &["robot-01"], "b2", 1.0, 1.0, noon());
         assert!(v.violation.unwrap().1.contains("禁入区"));
-        let v = judge(&zones, &["go2-01"], "b2", 5.0, 5.0, noon());
+        let v = judge(&zones, &["robot-01"], "b2", 5.0, 5.0, noon());
         assert_eq!(
             v,
             Verdict {
@@ -382,7 +382,7 @@ mod tests {
             }
         );
         assert_eq!(
-            judge(&zones, &["go2-01"], "other", 1.0, 1.0, noon()),
+            judge(&zones, &["robot-01"], "other", 1.0, 1.0, noon()),
             Verdict::default()
         );
     }
@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(
             judge(
                 &zones,
-                &["go2-03", "Charlie", "GO2-03"],
+                &["robot-03", "Charlie", "ROBOT-03"],
                 "b2",
                 20.0,
                 0.0,
@@ -413,7 +413,7 @@ mod tests {
         assert_eq!(
             judge(
                 &zones,
-                &["go2-01", "Alpha", "GO2-01"],
+                &["robot-01", "Alpha", "ROBOT-01"],
                 "b2",
                 20.0,
                 0.0,
@@ -423,7 +423,7 @@ mod tests {
         );
         let v = judge(
             &zones,
-            &["go2-01", "Alpha", "GO2-01"],
+            &["robot-01", "Alpha", "ROBOT-01"],
             "b2",
             20.0,
             0.0,
@@ -433,7 +433,7 @@ mod tests {
         assert!(
             judge(
                 &zones,
-                &["go2-01", "Alpha", "GO2-01"],
+                &["robot-01", "Alpha", "ROBOT-01"],
                 "b2",
                 5.0,
                 5.0,

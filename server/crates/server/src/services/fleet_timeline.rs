@@ -418,28 +418,28 @@ mod tests {
 
     #[test]
     fn compiles_design_timeline() {
-        let devices = vec!["go2-05".to_owned(), "go2-06".to_owned()];
+        let devices = vec!["robot-05".to_owned(), "robot-06".to_owned()];
         let skills = HashMap::from([(
-            "go2-05".to_owned(),
+            "robot-05".to_owned(),
             vec![json!({"name": "hello", "description": "打招呼"})],
         )]);
         let tl = json!([
-            {"device_id": "go2-05", "start_ms": 0, "end_ms": 2000, "action": "站立", "kind": "pose"},
-            {"device_id": "go2-05", "start_ms": 2500, "end_ms": 8000, "action": "队形前进 3 m", "kind": "move"},
-            {"device_id": "go2-05", "start_ms": 8600, "end_ms": 12000, "action": "打招呼", "kind": "act"},
-            {"device_id": "go2-06", "start_ms": 100, "end_ms": 200, "action": "x",
+            {"device_id": "robot-05", "start_ms": 0, "end_ms": 2000, "action": "站立", "kind": "pose"},
+            {"device_id": "robot-05", "start_ms": 2500, "end_ms": 8000, "action": "队形前进 3 m", "kind": "move"},
+            {"device_id": "robot-05", "start_ms": 8600, "end_ms": 12000, "action": "打招呼", "kind": "act"},
+            {"device_id": "robot-06", "start_ms": 100, "end_ms": 200, "action": "x",
              "command": {"kind": "set_speed", "level": "slow"}},
-            {"device_id": "go2-99", "start_ms": 0, "end_ms": 1, "action": "站立", "kind": "pose"}
+            {"device_id": "robot-99", "start_ms": 0, "end_ms": 1, "action": "站立", "kind": "pose"}
         ]);
         let steps = compile(&tl, &devices, &skills).unwrap();
         assert_eq!(steps.len(), 4);
-        assert_eq!(steps[1].device_id, "go2-06");
+        assert_eq!(steps[1].device_id, "robot-06");
         assert!(
             matches!(&steps[3].kind, StepKind::Once(Command::Action { name, .. }) if name == "hello")
         );
 
-        let bad = json!([{"device_id": "go2-06", "start_ms": 0, "end_ms": 1, "action": "打招呼", "kind": "act"},
-                         {"device_id": "go2-06", "start_ms": 0, "end_ms": 1, "action": "转圈圈", "kind": "move"}]);
+        let bad = json!([{"device_id": "robot-06", "start_ms": 0, "end_ms": 1, "action": "打招呼", "kind": "act"},
+                         {"device_id": "robot-06", "start_ms": 0, "end_ms": 1, "action": "转圈圈", "kind": "move"}]);
         let err = compile(&bad, &devices, &skills).unwrap_err().to_string();
         assert!(err.contains("打招呼") && err.contains("转圈圈"), "{err}");
     }

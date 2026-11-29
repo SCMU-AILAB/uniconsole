@@ -302,7 +302,9 @@ class MockRobot {
           -0.08 + (moving ? 0.3 * math.sin(_t * 5 + 1) : 0) + n(0.06),
           9.79 + (moving ? 0.25 * math.sin(_t * 13.2) : 0) + n(0.04),
         ],
-        locConfidence: device.id == 'go2-01' ? 0.54 + n(0.02) : 0.92 + n(0.02),
+        locConfidence: device.id == 'robot-01'
+            ? 0.54 + n(0.02)
+            : 0.92 + n(0.02),
       ),
     );
   }
@@ -350,7 +352,7 @@ class MockRobotFleet
   late final Map<String, MockStore<List<CommandLogEntry>>> _logs = {
     for (final d in MockData.devices)
       d.id: MockStore([
-        if (d.id == 'go2-01')
+        if (d.id == 'robot-01')
           for (final (ago, text) in MockSeed.commandLog)
             CommandLogEntry(at: MockSeed.ago(ago), text: text),
       ]),
@@ -500,7 +502,7 @@ class MockRobotFleet
     final what = reason ?? '急停';
     _log(
       deviceId,
-      active ? 'sport.Damp() · $what（$who）' : 'estop.Release() · 解除$what（$who）',
+      active ? 'estop() · $what（$who）' : 'release_estop() · 解除$what（$who）',
     );
     world.devices.addEvent(
       deviceId,

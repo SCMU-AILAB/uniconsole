@@ -111,9 +111,10 @@ class ServerLink:
 
     async def _session(self, ws: ClientConnection) -> None:
         backend = self.controller.backend
+        can_stream_video = self.video is not None and bool(backend.camera_stream_ids())
         await self.send(
             Hello(
-                capabilities=[c for c in backend.capabilities if c != "webrtc" or self.video is not None],
+                capabilities=[c for c in backend.capabilities if c != "webrtc" or can_stream_video],
                 skills=backend.skills(),
                 sensors=backend.sensors(),
                 **backend.info(),

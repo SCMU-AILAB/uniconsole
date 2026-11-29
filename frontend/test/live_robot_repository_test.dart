@@ -10,8 +10,44 @@ import 'package:uniconsole/data/api/api_client.dart';
 import 'package:uniconsole/data/api/live_robot_repository.dart';
 import 'package:uniconsole/data/models/models.dart';
 import 'package:uniconsole/data/repositories/repositories.dart';
+import 'package:uniconsole/features/control/control_page.dart';
 
 void main() {
+  test('device kind and auxiliary controls use advertised metadata', () {
+    final device = {
+      'id': 'loader-12',
+      'name': 'Loader',
+      'code': 'WAREHOUSE-12',
+      'model': 'Warehouse Rover A',
+      'status': 'online',
+      'meta': {
+        'capabilities': ['mode', 'action'],
+        'skills': [
+          {
+            'name': 'custom_avoid_cycle',
+            'control': {'role': 'obstacle_avoidance', 'interaction': 'button'},
+          },
+          {'name': 'set_light'},
+        ],
+      },
+    };
+    final wheeled = deviceFromJson({...device, 'kind': 'wheeled'});
+    expect(wheeled.id, 'loader-12');
+    expect(wheeled.model, 'Warehouse Rover A');
+    expect(wheeled.kind, DeviceKind.wheeled);
+    expect(wheeled.supportsMove, isFalse);
+    expect(wheeled.supportsPostureModes, isFalse);
+    final avoid = AssistRole.avoid.controlFor(wheeled, demo: false);
+    expect(avoid?.name, 'custom_avoid_cycle');
+    expect(avoid?.interaction, 'button');
+    expect(AssistRole.light.controlFor(wheeled, demo: false), isNull);
+    expect(deviceFromJson({...device, 'kind': 'other'}).kind, DeviceKind.other);
+    expect(
+      deviceFromJson({...device, 'kind': 'dog'}).supportsPostureModes,
+      isTrue,
+    );
+  });
+
   test('real telemetry converts angles and preserves unavailable sensors', () {
     final tm = telemetryFromJson({
       'device_id': 'dog',

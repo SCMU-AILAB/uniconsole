@@ -59,7 +59,7 @@ class MoveCommand extends DeviceCommand {
   };
 
   @override
-  String get logText => 'sport.Move(vx=${_n(vx)}, vy=${_n(vy)}, wz=${_n(wz)})';
+  String get logText => 'move(vx=${_n(vx)}, vy=${_n(vy)}, wz=${_n(wz)})';
 }
 
 class StopCommand extends DeviceCommand {
@@ -69,7 +69,7 @@ class StopCommand extends DeviceCommand {
   Map<String, Object?> toJson() => {'kind': 'stop'};
 
   @override
-  String get logText => 'sport.StopMove()';
+  String get logText => 'stop()';
 
   @override
   bool get isMotion => false;
@@ -84,7 +84,7 @@ class SetModeCommand extends DeviceCommand {
   Map<String, Object?> toJson() => {'kind': 'set_mode', 'mode': mode.name};
 
   @override
-  String get logText => 'sport.SwitchGait(${mode.name})';
+  String get logText => 'set_mode(${mode.name})';
 
   /// 阻尼属于停止类指令；趴下仍需控制权且会被急停拒绝。
   @override
@@ -100,7 +100,7 @@ class SetSpeedCommand extends DeviceCommand {
   Map<String, Object?> toJson() => {'kind': 'set_speed', 'level': level.name};
 
   @override
-  String get logText => 'sport.SpeedLevel(${level.name}, ${level.mps} m/s)';
+  String get logText => 'set_speed(${level.name}, ${level.mps} m/s)';
 }
 
 class ActionCommand extends DeviceCommand {

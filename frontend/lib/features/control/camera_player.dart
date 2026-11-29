@@ -13,23 +13,24 @@ final cameraPeerFactoryProvider = Provider<CameraPeer Function()>(
   (ref) => FlutterCameraPeer.new,
 );
 
-/// Both control layouts use the same robot-advertised front camera capability.
 class CameraFeed extends ConsumerWidget {
-  const CameraFeed({super.key, required this.deviceId, required this.online});
+  const CameraFeed({
+    super.key,
+    required this.deviceId,
+    required this.online,
+    required this.streamId,
+  });
   final String deviceId;
   final bool online;
+  final String? streamId;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final signaling = ref.watch(liveRobotProvider);
-    final status = ref.watch(sensorStatusProvider(deviceId));
-    final front =
-        status.value?.cameras.any(
-          (camera) => camera.id == 'front' || camera.name == 'front',
-        ) ??
-        false;
     if (signaling == null) return const _CameraMessage('演示模式 · 无实时视频');
-    if (!front) {
+    final stream = streamId;
+    if (stream == null) {
+      final status = ref.watch(sensorStatusProvider(deviceId));
       return _CameraMessage(
         !online
             ? '设备离线'
@@ -37,12 +38,13 @@ class CameraFeed extends ConsumerWidget {
             ? '无法读取相机信息：${status.error}'
             : status.isLoading
             ? '正在读取相机信息…'
-            : '设备未提供前置相机',
+            : '设备未提供可播放的相机',
       );
     }
     return CameraPlayer(
       signaling: signaling,
       deviceId: deviceId,
+      streamId: stream,
       online: online,
       connected: ref.watch(controlConnectionProvider).value ?? false,
       peerFactory: ref.watch(cameraPeerFactoryProvider),
@@ -55,12 +57,14 @@ class CameraPlayer extends StatefulWidget {
     super.key,
     required this.signaling,
     required this.deviceId,
+    required this.streamId,
     required this.online,
     required this.connected,
     required this.peerFactory,
   });
   final CameraSignaling signaling;
   final String deviceId;
+  final String streamId;
   final bool online, connected;
   final CameraPeer Function() peerFactory;
 
@@ -92,6 +96,7 @@ class _CameraPlayerState extends State<CameraPlayer>
     _session = CameraSession(
       signaling: widget.signaling,
       deviceId: widget.deviceId,
+      streamId: widget.streamId,
       peer: widget.peerFactory(),
     )..addListener(_changed);
     _session!.start();
@@ -108,6 +113,7 @@ class _CameraPlayerState extends State<CameraPlayer>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.signaling != widget.signaling ||
         oldWidget.deviceId != widget.deviceId ||
+        oldWidget.streamId != widget.streamId ||
         oldWidget.online != widget.online) {
       _release();
       _start();

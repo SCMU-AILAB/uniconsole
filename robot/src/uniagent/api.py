@@ -1,7 +1,7 @@
 """机器人端 FastAPI 服务。
 
 职责：
-1. 进程宿主：初始化执行后端（mock / Go2Agent）、安全看门狗、与服务器的长连接；
+1. 进程宿主：初始化机器人适配器、安全看门狗、与服务器的长连接；
 2. 本地 API：现场调试、健康检查（供 systemd / 运维探活）。
 
 本地控制接口需要 `X-Local-Token`（LOCAL_API_TOKEN），为空时只开放只读接口和急停。
@@ -73,7 +73,8 @@ def create_app(settings: Settings | None = None, connect_server: bool = True) ->
     @app.get("/health")
     def health(c: Ctl):
         link: ServerLink = app.state.link
-        frame = c.backend.camera_frame()
+        streams = c.backend.camera_stream_ids()
+        frame = c.backend.camera_frame(streams[0]) if streams else None
         return {
             "ok": True,
             "device_id": settings.device_id,

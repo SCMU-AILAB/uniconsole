@@ -115,7 +115,7 @@ pub struct Pose {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Telemetry {
     pub ts: DateTime<Utc>,
-    /// 后端拿不到电量时为空（例如 Go2Agent 目前只订阅 sportmodestate）
+    /// 后端拿不到电量时为空
     #[serde(default)]
     pub battery: Option<f32>,
     #[serde(default)]
@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn webrtc_wire_format() {
-        let raw = r#"{"type":"webrtc_offer","device_id":"go2-01","session_id":"s1","sdp":"v=0"}"#;
+        let raw = r#"{"type":"webrtc_offer","device_id":"robot-01","session_id":"s1","sdp":"v=0"}"#;
         match serde_json::from_str::<ClientToServer>(raw).unwrap() {
             ClientToServer::WebrtcOffer { streams, .. } => assert!(streams.is_empty()),
             other => panic!("unexpected {other:?}"),
@@ -542,7 +542,7 @@ mod tests {
         ));
         let ev = ServerEvent::WebrtcAnswer {
             conn_id: Uuid::nil(),
-            device_id: "go2-01".into(),
+            device_id: "robot-01".into(),
             session_id: "s1".into(),
             sdp: "v=0".into(),
         };

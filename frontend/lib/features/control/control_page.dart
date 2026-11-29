@@ -40,34 +40,62 @@ const controlModes = [
   MotionMode.damp,
 ];
 
+enum AssistRole {
+  avoid('obstacle_avoidance', '避障', '切换避障', 'set_obstacle_avoidance'),
+  light('light', '灯光', '灯光', 'set_lights'),
+  voice('voice', '语音', '语音', 'set_voice');
+
+  const AssistRole(this.role, this.label, this.buttonLabel, this.demoSkill);
+
+  final String role;
+  final String label;
+  final String buttonLabel;
+  final String demoSkill;
+
+  DeviceSkillControl? controlFor(Device device, {required bool demo}) {
+    if (demo) return DeviceSkillControl(demoSkill, role, 'toggle');
+    if (device.capabilities?.contains('action') == false) return null;
+    return device.skillControls
+        .where(
+          (c) =>
+              c.role == role &&
+              (c.interaction == 'button' || c.interaction == 'toggle'),
+        )
+        .firstOrNull;
+  }
+}
+
 /// 页面级 UI 状态（摄像头、辅助开关、录制）。
 class ControlUiState {
   const ControlUiState({
     this.camera = Camera.front,
-    this.avoid = true,
-    this.light = false,
-    this.voice = false,
+    this.streamId,
+    this.assistValues = const {},
+    this.pendingAssist = const {},
     this.recording = false,
   });
 
   final Camera camera;
-  final bool avoid;
-  final bool light;
-  final bool voice;
+  final String? streamId;
+  final Map<AssistRole, bool> assistValues;
   final bool recording;
+  final Set<AssistRole> pendingAssist;
+
+  String? selectedStream(Map<String, String> streams) =>
+      streams.containsKey(streamId) ? streamId : streams.keys.firstOrNull;
 
   ControlUiState copyWith({
     Camera? camera,
-    bool? avoid,
-    bool? light,
-    bool? voice,
+    String? streamId,
+    Map<AssistRole, bool>? assistValues,
     bool? recording,
+    Set<AssistRole>? pendingAssist,
   }) => ControlUiState(
     camera: camera ?? this.camera,
-    avoid: avoid ?? this.avoid,
-    light: light ?? this.light,
-    voice: voice ?? this.voice,
+    streamId: streamId ?? this.streamId,
+    assistValues: assistValues ?? this.assistValues,
     recording: recording ?? this.recording,
+    pendingAssist: pendingAssist ?? this.pendingAssist,
   );
 }
 
@@ -81,15 +109,98 @@ class ControlUi extends Notifier<ControlUiState> {
 
   void update(ControlUiState Function(ControlUiState) f) => state = f(state);
 
-  void nextCamera() => state = state.copyWith(
-    camera: ref.read(liveRobotProvider) != null
-        ? Camera.front
-        : Camera.values[(state.camera.index + 1) % Camera.values.length],
-  );
+  Future<void> setAssist(AssistRole role, String skill, bool value) async {
+    if (state.pendingAssist.contains(role)) return;
+    state = state.copyWith(pendingAssist: {...state.pendingAssist, role});
+    try {
+      final result = await ref
+          .read(controlRepositoryProvider)
+          .send(deviceId, ActionCommand(skill, {'on': value}));
+      if (ref.mounted && result.ok) {
+        state = state.copyWith(
+          assistValues: {...state.assistValues, role: value},
+        );
+      }
+    } finally {
+      if (ref.mounted) {
+        state = state.copyWith(
+          pendingAssist: {...state.pendingAssist}..remove(role),
+        );
+      }
+    }
+  }
+
+  void nextCamera() {
+    if (ref.read(liveRobotProvider) == null) {
+      state = state.copyWith(
+        camera: Camera.values[(state.camera.index + 1) % Camera.values.length],
+      );
+      return;
+    }
+    final streams = ref
+        .read(sensorStatusProvider(deviceId))
+        .value
+        ?.cameraStreams;
+    if (streams == null || streams.length < 2) return;
+    final ids = streams.keys.toList();
+    final index = ids.indexOf(state.selectedStream(streams)!);
+    state = state.copyWith(streamId: ids[(index + 1) % ids.length]);
+  }
 }
 
 final controlUiProvider = NotifierProvider.autoDispose
     .family<ControlUi, ControlUiState, String>(ControlUi.new);
+
+class LiveCameraPicker extends ConsumerWidget {
+  const LiveCameraPicker({
+    super.key,
+    required this.deviceId,
+    required this.streams,
+    required this.streamId,
+  });
+
+  final String deviceId;
+  final Map<String, String> streams;
+  final String? streamId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final label = streams[streamId];
+    if (label == null) return const SizedBox.shrink();
+    final style = context.type.subhead.copyWith(color: context.colors.hudText);
+    final name = ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 120),
+      child: Text(
+        label,
+        style: style,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+    );
+    if (streams.length == 1) return HudPanel(child: name);
+    return AppMenu<String>(
+      options: [for (final e in streams.entries) MenuOption(e.key, e.value)],
+      selected: streamId,
+      onSelected: (id) => ref
+          .read(controlUiProvider(deviceId).notifier)
+          .update((s) => s.copyWith(streamId: id)),
+      anchor: (context, toggle) => Pressable(
+        semanticLabel: '切换相机，当前 $label',
+        onTap: toggle,
+        builder: (context, _) => HudPanel(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              name,
+              const SizedBox(width: AppSpacing.x1),
+              AppIcon(AppIcons.chevronDown, size: 12, color: style.color),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 /// 操控页共享的派生状态与动作，桌面与移动布局共用。
 class ControlActions {
@@ -114,8 +225,8 @@ class ControlActions {
     await _repo.send(deviceId, SetSpeedCommand(level));
   }
 
-  Future<void> setAssist(String name, bool on) =>
-      _repo.send(deviceId, ActionCommand(name, {'on': on}));
+  Future<CommandResult> runSkill(String name) =>
+      _repo.send(deviceId, ActionCommand(name));
 
   Future<void> requestLease() =>
       ref.read(leaseRepositoryProvider).acquire(deviceId);
@@ -126,13 +237,17 @@ class ControlActions {
   }
 
   /// 键盘：W A S D / Q E 移动转向，空格急停，1–6 姿态，C 切换摄像头。
-  KeyEventResult onKey(KeyEvent e, {required bool canMove}) {
+  KeyEventResult onKey(
+    KeyEvent e, {
+    required ControlGate gate,
+    required Device device,
+  }) {
     if (e.logicalKey == LogicalKeyboardKey.space) {
       if (e is KeyDownEvent) toggleEstop();
       return KeyEventResult.handled;
     }
     if (ControlInputState.movementKeys.contains(e.logicalKey)) {
-      if (canMove || e is KeyUpEvent) {
+      if (gate.canMove || e is KeyUpEvent) {
         ref.read(controlInputProvider(deviceId).notifier).key(e);
       }
       return KeyEventResult.handled;
@@ -151,7 +266,7 @@ class ControlActions {
       LogicalKeyboardKey.digit6,
     ];
     final i = digits.indexOf(e.logicalKey);
-    if (i >= 0 && canMove) {
+    if (i >= 0 && gate.canAct && device.supportsPostureModes) {
       setMode(controlModes[i]);
       return KeyEventResult.handled;
     }
@@ -165,13 +280,16 @@ class ControlGate {
     required this.online,
     required this.holds,
     required this.estop,
+    required this.supportsMove,
   });
 
   final bool online;
   final bool holds;
   final bool estop;
+  final bool supportsMove;
 
-  bool get canMove => online && holds && !estop;
+  bool get canAct => online && holds && !estop;
+  bool get canMove => canAct && supportsMove;
 }
 
 ControlGate watchGate(WidgetRef ref, Device d) => ControlGate(
@@ -180,6 +298,7 @@ ControlGate watchGate(WidgetRef ref, Device d) => ControlGate(
       (ref.watch(controlConnectionProvider).value ?? false),
   holds: ref.watch(holdsLeaseProvider(d.id)),
   estop: ref.watch(estopProvider(d.id)).value ?? false,
+  supportsMove: d.supportsMove,
 );
 
 String signed(double v, [int digits = 2]) {
@@ -242,7 +361,7 @@ class _ControlPageState extends ConsumerState<ControlPage> {
     return Focus(
       focusNode: _focus,
       autofocus: true,
-      onKeyEvent: (_, e) => actions.onKey(e, canMove: gate.canMove),
+      onKeyEvent: (_, e) => actions.onKey(e, gate: gate, device: d),
       child: mobile
           ? MobileControlView(device: d, gate: gate, actions: actions)
           : _DesktopControl(device: d, gate: gate, actions: actions),
@@ -550,28 +669,38 @@ class _Video extends ConsumerWidget {
     final cloud = gate.online
         ? ref.watch(pointCloudProvider(d.id)).value
         : null;
-    final mode = tm?.mode == null ? null : MotionMode.values.byName(tm!.mode!);
+    final mode = MotionMode.values.asNameMap()[tm?.mode];
 
     final live = ref.watch(liveRobotProvider) != null;
+    final streams = live
+        ? ref.watch(sensorStatusProvider(d.id)).value?.cameraStreams ??
+              const <String, String>{}
+        : const <String, String>{};
+    final streamId = ui.selectedStream(streams);
     return VideoPanel(
-      video: live ? CameraFeed(deviceId: d.id, online: gate.online) : null,
+      video: live
+          ? CameraFeed(deviceId: d.id, online: gate.online, streamId: streamId)
+          : null,
       showCrosshair: !live,
       placeholder: !gate.online
           ? '[设备离线]'
           : live
           ? ''
           : '[${ui.camera.label}视频流 · WebRTC]',
-      topLeft: HudSegmented<Camera>(
-        semanticLabel: '摄像头',
-        options: [
-          for (final cam in live ? [Camera.front] : Camera.values)
-            (cam, cam.label),
-        ],
-        value: live ? Camera.front : ui.camera,
-        onChanged: (cam) => ref
-            .read(controlUiProvider(d.id).notifier)
-            .update((s) => s.copyWith(camera: cam)),
-      ),
+      topLeft: live
+          ? LiveCameraPicker(
+              deviceId: d.id,
+              streams: streams,
+              streamId: streamId,
+            )
+          : HudSegmented<Camera>(
+              semanticLabel: '摄像头',
+              options: [for (final cam in Camera.values) (cam, cam.label)],
+              value: ui.camera,
+              onChanged: (cam) => ref
+                  .read(controlUiProvider(d.id).notifier)
+                  .update((s) => s.copyWith(camera: cam)),
+            ),
       topRight: gate.online && !live
           ? LiveIndicator(
               detail:
@@ -660,8 +789,38 @@ class _ControlPad extends ConsumerWidget {
     final input = ref.watch(controlInputProvider(d.id));
     final ui = ref.watch(controlUiProvider(d.id));
     final tm = gate.online ? ref.watch(telemetryProvider(d.id)).value : null;
-    final mode = tm?.mode == null ? null : MotionMode.values.byName(tm!.mode!);
+    final mode = MotionMode.values.asNameMap()[tm?.mode];
     final notifier = ref.read(controlInputProvider(d.id).notifier);
+    final demo = ref.watch(liveRobotProvider) == null;
+    final controls = [
+      for (final role in AssistRole.values)
+        if (role.controlFor(d, demo: demo)
+            case final DeviceSkillControl control)
+          (role, control),
+    ];
+    Widget assistControl(AssistRole role, DeviceSkillControl control) {
+      if (control.interaction == 'button') {
+        return SecondaryButton(
+          label: role.buttonLabel,
+          onPressed: gate.canAct ? () => actions.runSkill(control.name) : null,
+        );
+      }
+      final selected =
+          ui.assistValues[role] ??
+          (demo && role == AssistRole.avoid ? true : null);
+      return AppChip(
+        label: role == AssistRole.avoid && selected != null
+            ? '避障 ${selected ? '开' : '关'}'
+            : role.label,
+        selected: selected ?? false,
+        onChanged: !gate.canAct || ui.pendingAssist.contains(role)
+            ? null
+            : (value) => ref
+                  .read(controlUiProvider(d.id).notifier)
+                  .setAssist(role, control.name, value),
+      );
+    }
+
     // 与服务器一致：急停时只允许阻尼等停止类指令。
     bool modeEnabled(MotionMode m) =>
         gate.online && gate.holds && (!gate.estop || m == MotionMode.damp);
@@ -675,31 +834,33 @@ class _ControlPad extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        label('姿态与动作'),
-        LayoutBuilder(
-          builder: (context, box) {
-            const gap = AppSpacing.x2;
-            final w = (box.maxWidth - gap * 2) / 3;
-            return Wrap(
-              spacing: gap,
-              runSpacing: gap,
-              children: [
-                for (final m in controlModes)
-                  SizedBox(
-                    width: w,
-                    child: _ModeButton(
-                      label: m.label,
-                      selected: m == mode,
-                      onPressed: modeEnabled(m)
-                          ? () => actions.setMode(m)
-                          : null,
+        if (d.supportsPostureModes) ...[
+          label('姿态与动作'),
+          LayoutBuilder(
+            builder: (context, box) {
+              const gap = AppSpacing.x2;
+              final w = (box.maxWidth - gap * 2) / 3;
+              return Wrap(
+                spacing: gap,
+                runSpacing: gap,
+                children: [
+                  for (final m in controlModes)
+                    SizedBox(
+                      width: w,
+                      child: _ModeButton(
+                        label: m.label,
+                        selected: m == mode,
+                        onPressed: modeEnabled(m)
+                            ? () => actions.setMode(m)
+                            : null,
+                      ),
                     ),
-                  ),
-              ],
-            );
-          },
-        ),
-        const SizedBox(height: AppSpacing.x4),
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: AppSpacing.x4),
+        ],
         Wrap(
           spacing: AppSpacing.x4,
           runSpacing: AppSpacing.x3,
@@ -731,54 +892,21 @@ class _ControlPad extends ConsumerWidget {
                 ],
               ),
             ),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                label('辅助'),
-                Wrap(
-                  spacing: AppSpacing.x2,
-                  children: [
-                    AppChip(
-                      label: ui.avoid ? '避障 开' : '避障 关',
-                      selected: ui.avoid,
-                      onChanged: gate.online && gate.holds
-                          ? (v) {
-                              ref
-                                  .read(controlUiProvider(d.id).notifier)
-                                  .update((s) => s.copyWith(avoid: v));
-                              actions.setAssist('obstacle_avoid.Enable', v);
-                            }
-                          : null,
-                    ),
-                    AppChip(
-                      label: '灯光',
-                      selected: ui.light,
-                      onChanged: gate.online && gate.holds
-                          ? (v) {
-                              ref
-                                  .read(controlUiProvider(d.id).notifier)
-                                  .update((s) => s.copyWith(light: v));
-                              actions.setAssist('light.Switch', v);
-                            }
-                          : null,
-                    ),
-                    AppChip(
-                      label: '语音',
-                      selected: ui.voice,
-                      onChanged: gate.online && gate.holds
-                          ? (v) {
-                              ref
-                                  .read(controlUiProvider(d.id).notifier)
-                                  .update((s) => s.copyWith(voice: v));
-                              actions.setAssist('voice.Enable', v);
-                            }
-                          : null,
-                    ),
-                  ],
-                ),
-              ],
-            ),
+            if (controls.isNotEmpty)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  label('辅助'),
+                  Wrap(
+                    spacing: AppSpacing.x2,
+                    children: [
+                      for (final (role, control) in controls)
+                        assistControl(role, control),
+                    ],
+                  ),
+                ],
+              ),
           ],
         ),
       ],
@@ -1000,6 +1128,16 @@ class JointTempsCard extends ConsumerWidget {
     final tm = device.status.isOnline
         ? ref.watch(telemetryProvider(device.id)).value
         : null;
+    if (device.kind != DeviceKind.dog) {
+      final maxTemp = tm?.maxJointTemp?.round() ?? device.maxMotorTemp;
+      return AppCard(
+        title: '电机温度',
+        child: MetricCell(
+          label: '最高温度',
+          value: maxTemp == null ? '—' : '$maxTemp °C',
+        ),
+      );
+    }
     const legs = ['FL', 'FR', 'RL', 'RR'];
     const joints = ['髋 Hip', '大腿 Thigh', '小腿 Calf'];
 

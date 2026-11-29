@@ -85,7 +85,13 @@ class _SensorsPageState extends ConsumerState<SensorsPage> {
       size: mobile ? SegmentedSize.mobile : SegmentedSize.small,
       value: _tab,
       onChanged: (v) => setState(() => _tab = v),
-      options: [for (final t in SensorTab.values) SegmentOption(t, t.label)],
+      options: [
+        for (final t in SensorTab.values)
+          SegmentOption(
+            t,
+            t == SensorTab.joints && d.kind != DeviceKind.dog ? '电机' : t.label,
+          ),
+      ],
     );
 
     final cloudPanel = _CloudPanel(
@@ -103,11 +109,11 @@ class _SensorsPageState extends ConsumerState<SensorsPage> {
     final cams = _CameraGrid(
       deviceId: d.id,
       paused: _frozen != null,
-      cameras: status?.cameras ?? const [],
+      status: status,
       online: online,
     );
     final imu = _ImuChart(history: history);
-    final feet = _FootForces(tm: tm);
+    final feet = d.kind == DeviceKind.dog ? _FootForces(tm: tm) : null;
     final topics = _Topics(topics: status?.topics ?? const []);
 
     Widget grid(List<Widget> cards, {double min = 260}) => LayoutBuilder(
@@ -151,13 +157,13 @@ class _SensorsPageState extends ConsumerState<SensorsPage> {
             );
           },
         ),
-        grid([imu, feet, topics]),
+        grid([imu, ?feet, topics]),
       ],
       SensorTab.cameras => [
         _CameraGrid(
           deviceId: d.id,
           paused: _frozen != null,
-          cameras: status?.cameras ?? const [],
+          status: status,
           online: online,
           large: true,
         ),
@@ -170,7 +176,7 @@ class _SensorsPageState extends ConsumerState<SensorsPage> {
         grid([imu, _ImuNumbers(tm: tm), _Odometry(tm: tm)]),
       ],
       SensorTab.joints => [
-        grid([JointTempsCard(device: d), feet], min: 320),
+        grid([JointTempsCard(device: d), ?feet], min: 320),
       ],
     };
 
@@ -487,14 +493,14 @@ class _CameraGrid extends StatelessWidget {
   const _CameraGrid({
     required this.deviceId,
     required this.paused,
-    required this.cameras,
+    required this.status,
     required this.online,
     this.large = false,
   });
 
   final String deviceId;
   final bool paused;
-  final List<SensorSource> cameras;
+  final SensorStatus? status;
   final bool online;
   final bool large;
 
@@ -502,6 +508,7 @@ class _CameraGrid extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.colors;
     final t = context.type;
+    final cameras = status?.cameras ?? const [];
     return LayoutBuilder(
       builder: (context, box) {
         const gap = AppSpacing.x3;
@@ -513,6 +520,7 @@ class _CameraGrid extends StatelessWidget {
           children: [
             for (final cam in cameras)
               SizedBox(
+                key: cam.id == null ? null : ValueKey(cam.id),
                 width: w,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -527,18 +535,21 @@ class _CameraGrid extends StatelessWidget {
                           borderRadius: BorderRadius.circular(AppRadius.group),
                         ),
                         clipBehavior: Clip.antiAlias,
-                        child:
-                            !paused &&
-                                (cam.id == 'front' || cam.name == 'front')
-                            ? CameraFeed(deviceId: deviceId, online: online)
-                            : Center(
-                                child: Text(
-                                  paused ? '视频已暂停' : '此相机尚未接入视频',
-                                  style: t.caption.copyWith(
-                                    color: c.hudSecondary,
-                                  ),
-                                ),
-                              ),
+                        child: switch (paused
+                            ? null
+                            : status?.streamIdFor(cam)) {
+                          final String streamId => CameraFeed(
+                            deviceId: deviceId,
+                            online: online,
+                            streamId: streamId,
+                          ),
+                          null => Center(
+                            child: Text(
+                              paused ? '视频已暂停' : '此相机尚未接入视频',
+                              style: t.caption.copyWith(color: c.hudSecondary),
+                            ),
+                          ),
+                        },
                       ),
                     ),
                     const SizedBox(height: AppSpacing.x2),

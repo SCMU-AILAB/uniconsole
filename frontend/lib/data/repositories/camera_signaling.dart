@@ -4,7 +4,12 @@ abstract interface class CameraSignaling {
   Stream<bool> watchConnection();
   Future<List<Map<String, dynamic>>> cameraIceServers();
   Stream<Map<String, dynamic>> cameraSignals(String deviceId, String sessionId);
-  void cameraOffer(String deviceId, String sessionId, String sdp);
+  void cameraOffer(
+    String deviceId,
+    String sessionId,
+    String sdp, {
+    required String streamId,
+  });
   void cameraIce(
     String deviceId,
     String sessionId,

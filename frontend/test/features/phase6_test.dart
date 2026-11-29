@@ -73,13 +73,13 @@ void main() {
       await settle(tester);
       expect(find.text('执行中 · 第 1/4 步'), findsOneWidget);
       expect(
-        container.read(deviceProvider('go2-02'))!.status,
+        container.read(deviceProvider('robot-02'))!.status,
         DeviceStatus.busy,
       );
       await tapText(tester, '中止并停止所有设备');
       expect(find.text('已中止'), findsOneWidget);
       expect(
-        container.read(deviceProvider('go2-02'))!.status,
+        container.read(deviceProvider('robot-02'))!.status,
         DeviceStatus.online,
       );
       await close(tester);
@@ -130,7 +130,7 @@ void main() {
       final events = await tester.runAsync(
         () => container
             .read(deviceRepositoryProvider)
-            .watchEvents('go2-02')
+            .watchEvents('robot-02')
             .first,
       );
       expect(events!.first.text, 'Kanade 播报：「此区域禁止进入」');

@@ -92,7 +92,7 @@ class Telemetry(BaseModel):
     """遥测帧。joint_temps 顺序：[FL, FR, RL, RR] × [hip, thigh, calf]。"""
 
     ts: datetime = Field(default_factory=utcnow)
-    battery: float | None = None  # 后端拿不到电量时为空（Go2Agent 未订阅 lowstate）
+    battery: float | None = None  # 设备未报告电量时为空
     vx: float = 0.0
     vy: float = 0.0
     wz: float = 0.0
@@ -117,7 +117,7 @@ class Hello(BaseModel):
     sn: str | None = None
     ip: str | None = None
     capabilities: list[str] = Field(default_factory=list)
-    skills: list[dict] = Field(default_factory=list)  # [{name, description, tags, motion}]
+    skills: list[dict] = Field(default_factory=list)  # [{name, description, tags, motion, control?}]
     sensors: dict | None = None  # {lidar, cameras[], topics[]}
 
 
@@ -205,7 +205,7 @@ class WebrtcOffer(BaseModel):
     type: Literal["webrtc_offer"]
     session_id: str
     sdp: str
-    streams: list[str] = Field(default_factory=lambda: ["front"])
+    streams: list[str] = Field(default_factory=list)
     ice_servers: list[dict] = Field(default_factory=list)
 
 

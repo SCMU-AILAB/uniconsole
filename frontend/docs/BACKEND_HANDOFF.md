@@ -86,7 +86,7 @@ mock 里的行为（权限规则、状态变化、审计日志写法）就是前
 
 - **建议**：409 冲突带上相关设备，前端用它标红：
   ```json
-  {"error": {"code": "conflict", "message": "…", "device_ids": ["go2-05"]}}
+  {"error": {"code": "conflict", "message": "…", "device_ids": ["robot-05"]}}
   ```
 
 ### 1.4 时间、单位、坐标
@@ -143,6 +143,7 @@ mock 里的行为（权限规则、状态变化、审计日志写法）就是前
 | `user_id` | 「使用者」列、卡片上的头像 | 当前持有控制权的成员，前端可以从 `lease.holder_kind == "user"` 推出来，**不加也行** |
 
 对现有字段的使用：
+- `kind` 取 `dog`（四足）、`humanoid`（人形）、`wheeled`（轮式）或 `other`（其他）。`id` 和 `model` 由后端提供，前端按原值使用。
 - `battery`：可以是浮点，前端取整。
 - `max_motor_temp`：离线时请给 `null`。
 - `latency_ms`：离线时请给 `null`。
@@ -181,18 +182,18 @@ GET /device-groups → [{"id": "patrol", "name": "巡检队", "tone": "busy"}]
 {"samples": [{"ts": "…", "battery": 86, "max_motor_temp": 46, "latency_ms": 18, "voltage": 25.1, "pitch": 0.1, "roll": 0, "extra": {}}]}
 ```
 
-### 3.4 感知（缺）
+### 3.4 感知
 
 ```
-GET /devices/{id}/sensors →
+GET /devices/{id} → { …, "meta": { "capabilities": ["telemetry", "webrtc", "pointcloud"], "sensors":
 {
-  "lidar": "4D LiDAR · 360°×90° · 21,600 点/秒 · 10 Hz",
-  "cameras": [{"name": "前置 RGB", "detail": "1280×720 · 30 fps", "health": "ok|degraded|idle", "hz": 30}],
-  "topics":  [{"name": "/utlidar/cloud", "detail": "PointCloud2", "health": "ok", "hz": 10}]
-}
+  "lidar": "激光雷达 · 360°×90° · 21,600 点/秒 · 10 Hz",
+  "cameras": [{"id": "mast-rgb", "name": "云台相机", "detail": "1280×720 · 30 fps", "health": "ok|degraded|idle", "hz": 30}],
+  "topics":  [{"name": "/sensors/lidar/points", "detail": "PointCloud2", "health": "ok", "hz": 10}]
+}}}
 ```
 
-- 摄像头和话题的状态可以由机器人 `hello.capabilities` 加上遥测统计得出。
+- 可通过 WebRTC 播放的设备声明 `webrtc` 能力，并为每路摄像头上报流 `id`。`name` 用于显示。旧代理省略 `id` 时，仅 `name: "front"` 兼容为流 `front`。
 - 状态变化时发 changed:`sensors`（带 device id）。
 
 **点云：**
@@ -201,6 +202,8 @@ GET /devices/{id}/sensors →
 - 过渡方案：WS 下行二进制帧 `[device_id 长度 u8][device_id][ts i64 ms][N × (f32 x, f32 y)]`，前端按订阅接收。
 
 ### 3.5 操控：已有
+
+设备用 `meta.capabilities` 声明 `move`、`mode` 和 `action`。需要出现在操控页的辅助技能用 `meta.skills[].control` 标注，例如 `{"role": "obstacle_avoidance", "interaction": "button"}`。前端按 `role` 显示标签（`obstacle_avoidance`、`light`、`voice`），执行时使用技能上报的 `name`。`button` 发送空参数，`toggle` 发送布尔参数 `on` 并等待执行回执后更新显示。
 
 | 前端调用 | 接口 |
 |---|---|
@@ -239,7 +242,7 @@ GET /devices/{id}/events?limit=20 → [{"at": "…", "text": "Kanade 获得控�
 
 ```json
 {
-  "device_id": "go2-01",
+  "device_id": "robot-01",
   "holder_kind": "user|task|session",
   "holder_id": "kanade",
   "source": "单机操控",
@@ -277,15 +280,15 @@ GET /devices/{id}/events?limit=20 → [{"at": "…", "text": "Kanade 获得控�
 {
   "id": "fs-12", "number": 12, "title": "展厅迎宾",
   "initiator_id": "kanade", "started_at": "…",
-  "device_ids": ["go2-05", "go2-06"],
+  "device_ids": ["robot-05", "robot-06"],
   "formation": "v", "spacing": 1.2, "preset_id": "showroom",
   "control_mode": "领队-跟随", "clock_sync": "PTP · 局域网", "lost_link_action": "原地趴下",
   "clock_skew_ms": 3,
-  "timeline": [{"device_id": "go2-05", "start_ms": 0, "end_ms": 2000, "action": "stand", "kind": "pose|move|act"}],
+  "timeline": [{"device_id": "robot-05", "start_ms": 0, "end_ms": 2000, "action": "stand", "kind": "pose|move|act"}],
   "timeline_length_ms": 16000,
   "last_receipt": {
     "label": "同步站立", "sent_at": "…", "schedule_offset_ms": 200,
-    "acks": [{"device_id": "go2-05", "ok": true, "latency_ms": 22, "error": null}]
+    "acks": [{"device_id": "robot-05", "ok": true, "latency_ms": 22, "error": null}]
   },
   "paused": false
 }
@@ -342,7 +345,7 @@ POST /fleet-sessions {preset_id}            // 按预设发起
 **急停演练（缺）：**
 
 ```
-POST /safety/drill → {"at": "…", "responses": [{"device_id": "go2-01", "ms": 180}]}
+POST /safety/drill → {"at": "…", "responses": [{"device_id": "robot-01", "ms": 180}]}
 ```
 
 - 演练会给每台在线设备下发「演练急停」，测量从下发到确认停止的耗时。设备不会真的停机，需要机器人协议支持一个 `drill` 标志。
@@ -362,7 +365,7 @@ POST /safety/drill → {"at": "…", "responses": [{"device_id": "go2-01", "ms":
 
 | 字段 | 用途 |
 |---|---|
-| `metric_label` | 曲线标题，如「RL_calf 电机温度（°C）」 |
+| `metric_label` | 曲线标题，如「rear_left_calf 电机温度（°C）」 |
 | `metric` / `threshold` | 画曲线和阈值线，从触发的规则来 |
 | `location` | 触发位置，如「C 区仓库」「联调会话 #11」 |
 | `assignee_id` | 处理人 |
@@ -417,7 +420,7 @@ GET /maps → [{
   "width_m": 48, "height_m": 30, "origin": [0, 0], "resolution_cm": 5, "updated_at": "…",
   "areas": [{"polygon": [[x,y],…], "label": "仓库", "outline": false}],
   "chargers": [[x, y]],
-  "devices": [{"device_id": "go2-01", "x": 12.3, "y": 4.5, "yaw": 1.57}]
+  "devices": [{"device_id": "robot-01", "x": 12.3, "y": 4.5, "yaw": 1.57}]
 }]
 POST /maps/{id}/chargers {x, y}    // 手动标注充电桩
 POST /maps/{id}/remap              // 重新建图，由「地图更新」任务的设备执行
@@ -436,7 +439,7 @@ POST /maps/{id}/remap              // 重新建图，由「地图更新」任务
 ```json
 {
   "id": "m-1", "name": "B 区巡检", "map_id": "b2",
-  "assignee": {"device_id": "go2-03", "backup_device_id": "go2-04"},   // 或 {"preset_id": "showroom"}
+  "assignee": {"device_id": "robot-03", "backup_device_id": "robot-04"},   // 或 {"preset_id": "showroom"}
   "schedule": "每天 09:00、14:00",
   "state": "running|scheduled|paused",
   "completed": 3, "loop": true,
@@ -501,7 +504,7 @@ POST /recordings/{id}/export {format: "mcap|rosbag"} → {"url", "filename"}
 ```
 GET  /firmware → [{"device_id", "current", "target", "state", "progress": 0.4, "error"}]
      state: available | waiting_task | waiting_online | scheduled | queued | upgrading | failed | latest
-GET  /firmware/release → {"latest": {"Unitree Go2 EDU": "v1.1.8"}, "agent_version": "0.4.2", "notes": ["…"]}
+GET  /firmware/release → {"latest": {"巡检 Q4": "v1.1.8"}, "agent_version": "0.4.2", "notes": ["…"]}
 POST /firmware/upgrade {device_ids}     // 灰度：先升第一台，自检通过后其余并行；
                                          // 任务中的等任务结束，离线的上线后自动升
 POST /firmware/schedule {device_ids}    // 排进维护窗口
@@ -535,7 +538,7 @@ POST /diagnostics {device_ids} → {"url", "filename"}
 {
   "id": "linyue", "name": "林悦", "handle": "@linyue", "role": "owner",
   "color": 4294198070, "expires_at": null, "disabled": false,
-  "granted_device_ids": ["go2-01"],
+  "granted_device_ids": ["robot-01"],
   "video_only": false, "guest_link": false,
   "online": true, "last_seen": "…"
 }
@@ -597,7 +600,7 @@ PATCH /agent/skills/{name} {mode}                            // motion 技能设
 Message = {"id", "role": "user|agent", "text", "at",
   "plan": {"id", "title", "state": "pending|running|done|aborted|cancelled", "progress": "Alpha 已到达，Bravo 距离 6.2 m",
            "checks": [{"text": "路线不经过禁入区", "ok": true}],
-           "steps": [{"who": "Alpha", "device_id": "go2-01", "text": "返回 1 号充电桩",
+           "steps": [{"who": "Alpha", "device_id": "robot-01", "text": "返回 1 号充电桩",
                       "call": "navigate_to(target=\"dock-1\")", "eta": "约 10 分钟",
                       "summary": "距离 42 m", "state": "waiting|running|done|skipped"}]},
   "photo": {"device_id", "caption"}}
@@ -660,18 +663,19 @@ POST   /me/push-tokens {platform: "apns|fcm", token}      // 系统推送，见�
 
 ---
 
-## 15. 视频（API.md §4 未实现）
+## 15. 视频
 
-前端要的：
-- **画面：**每台设备 1–3 路，分别是前置、深度、后置。
+前端根据设备上报的摄像头流播放视频。操控页默认选择第一路可播放的流，感知中心每张卡片请求对应的流。前端每个会话传一个已选的流 ID，数组形状保留。
+
+后续扩展：
 - **画质：**偏好里的 `video_quality` 决定，弱网时按 `weak_network` 降级。
 - **中继：**偏好里的 `relay`，可选 自动 / 东京 / 上海 / 仅局域网直连。
 - **额外通道：**同一条 WebRTC 连接上带点云数据通道（§3.4）和对讲音频（§13）。
 
-**信令：**按 API.md 的计划走 `/api/v1/ws`。前端会实现下面这些消息：
+信令通过 `/api/v1/ws` 发送。
 
 ```json
-{"type": "webrtc_offer",  "device_id", "session_id", "sdp", "streams": ["front", "depth"]}
+{"type": "webrtc_offer",  "device_id", "session_id", "sdp", "streams": ["mast-rgb"]}
 {"type": "webrtc_answer", "device_id", "session_id", "sdp"}
 {"type": "webrtc_ice",    "device_id", "session_id", "candidate"}
 {"type": "webrtc_close",  "device_id", "session_id"}

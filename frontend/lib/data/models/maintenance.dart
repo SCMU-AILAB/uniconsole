@@ -143,7 +143,7 @@ class TerminalLine {
 
   final String text;
 
-  /// 命令行的提示符（`unitree@go2-01:~`），输出行为 null。
+  /// 命令行的提示符（`operator@robot-01:~`），输出行为 null。
   final String? prompt;
   final TerminalTone tone;
 }

@@ -135,13 +135,32 @@ class SensorStatus {
     required this.cameras,
     required this.topics,
     required this.lidar,
+    this.supportsWebrtc,
   });
 
   final List<SensorSource> cameras;
   final List<SensorSource> topics;
 
-  /// 「4D LiDAR · 360°×90° · 21,600 点/秒 · 10 Hz」
+  /// 「激光雷达 · 360°×90° · 21,600 点/秒 · 10 Hz」
   final String lidar;
+
+  /// Null for metadata that predates capability reporting.
+  final bool? supportsWebrtc;
+
+  String? streamIdFor(SensorSource camera) {
+    if (supportsWebrtc == false) return null;
+    final id = camera.id;
+    if (id != null) {
+      return supportsWebrtc == true && id.trim().isNotEmpty ? id : null;
+    }
+    return camera.name == 'front' ? 'front' : null;
+  }
+
+  Map<String, String> get cameraStreams => {
+    for (final camera in cameras)
+      if (streamIdFor(camera) case final String id)
+        id: camera.id == null ? '前置相机' : camera.name,
+  };
 
   int get liveCameras =>
       cameras.where((c) => c.health == SourceHealth.ok).length;

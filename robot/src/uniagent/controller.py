@@ -124,10 +124,7 @@ class Controller:
         self._moving = False
         log.warning("急停触发（来源：%s）", source)
         try:
-            if self.settings.estop_mode == "damp":
-                await self.backend.damp()
-            else:
-                await self.backend.stop()
+            await self.backend.emergency_stop(self.settings.estop_mode)
         except AdapterError:
             log.exception("急停执行失败")
             raise

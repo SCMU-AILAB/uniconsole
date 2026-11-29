@@ -14,6 +14,7 @@ class CameraSession extends ChangeNotifier {
   CameraSession({
     required this.signaling,
     required this.deviceId,
+    required this.streamId,
     required this.peer,
     this.connectTimeout = const Duration(seconds: 30),
   }) : sessionId = List.generate(
@@ -23,11 +24,12 @@ class CameraSession extends ChangeNotifier {
 
   final CameraSignaling signaling;
   final String deviceId;
+  final String streamId;
   final String sessionId;
   final CameraPeer peer;
   final Duration connectTimeout;
   CameraPhase phase = CameraPhase.connecting;
-  String message = '正在连接前置相机…';
+  String message = '正在连接相机…';
   bool ready = false;
   bool _started = false, _stopped = false, _disposed = false;
   bool _offered = false, _answered = false;
@@ -94,7 +96,7 @@ class CameraSession extends ChangeNotifier {
       if (_stopped) return;
       _timeout?.cancel();
       phase = CameraPhase.playing;
-      message = '前置相机';
+      message = '正在播放';
       _notify();
     };
     peer.onFailure = fail;
@@ -109,7 +111,7 @@ class CameraSession extends ChangeNotifier {
       _notify();
       final sdp = await peer.offer();
       if (_stopped) return;
-      signaling.cameraOffer(deviceId, sessionId, sdp);
+      signaling.cameraOffer(deviceId, sessionId, sdp, streamId: streamId);
       _offered = true;
       for (final candidate in _localIce) {
         signaling.cameraIce(deviceId, sessionId, candidate);

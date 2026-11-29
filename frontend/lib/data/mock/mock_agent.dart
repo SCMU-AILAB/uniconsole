@@ -180,7 +180,7 @@ class MockAgentRepository implements AgentRepository {
   }
 
   AgentMessage _look(Device? d) {
-    final dev = d ?? world.devices.device('go2-01')!;
+    final dev = d ?? world.devices.device('robot-01')!;
     if (!dev.status.isOnline) {
       return _say('${dev.name} 当前离线（${dev.location}），拿不到画面。');
     }
@@ -254,18 +254,18 @@ class MockAgentRepository implements AgentRepository {
   // ---- 计划 ----
 
   AgentPlan _gatherPlan({String? id}) {
-    final alpha = world.devices.device('go2-01')!;
-    final bravo = world.devices.device('go2-02')!;
+    final alpha = world.devices.device('robot-01')!;
+    final bravo = world.devices.device('robot-02')!;
     final planId = id ?? _id('p');
     _durations[planId] = [3, 5, 1, 2];
-    final bravoFree = !world.leases.holds('go2-02');
+    final bravoFree = !world.leases.holds('robot-02');
     return AgentPlan(
       id: planId,
       title: '执行计划',
       steps: const [
         AgentStep(
           who: 'Alpha',
-          deviceId: 'go2-01',
+          deviceId: 'robot-01',
           text: '导航到 C 区 · 仓库门口（左侧）',
           call: 'navigate_to(target="C-gate", side="left")',
           eta: '约 90 秒',
@@ -273,7 +273,7 @@ class MockAgentRepository implements AgentRepository {
         ),
         AgentStep(
           who: 'Bravo',
-          deviceId: 'go2-02',
+          deviceId: 'robot-02',
           text: '申请控制权并导航到 C 区 · 仓库门口（右侧）',
           call: 'lease.acquire() → navigate_to(target="C-gate", side="right")',
           eta: '约 120 秒',
@@ -287,7 +287,7 @@ class MockAgentRepository implements AgentRepository {
         ),
         AgentStep(
           who: 'Bravo',
-          deviceId: 'go2-02',
+          deviceId: 'robot-02',
           text: '对准门锁拍照，发送到本对话',
           call: 'capture_photo(cam="front", focus="door_lock")',
           eta: '约 5 秒',
@@ -630,7 +630,7 @@ class MockAgentRepository implements AgentRepository {
           _say(
             'Alpha 和 Bravo 已在 C 区仓库门口集合。这是 Bravo 拍到的门锁照片：',
             photo: const AgentPhoto(
-              deviceId: 'go2-02',
+              deviceId: 'robot-02',
               caption: 'Bravo · 前置摄像头 · C 区仓库门锁',
             ),
           ),
@@ -701,7 +701,7 @@ class MockAgentRepository implements AgentRepository {
       id: 'c1',
       title: 'Alpha 和 Bravo 去 C 区仓库门口集合',
       updatedAt: at,
-      deviceIds: const ['go2-01', 'go2-02'],
+      deviceIds: const ['robot-01', 'robot-02'],
       mapId: 'c-warehouse',
       messages: [
         AgentMessage(
@@ -754,8 +754,7 @@ class MockAgentRepository implements AgentRepository {
           AgentMessage(
             id: 'h4',
             role: AgentRole.agent,
-            text:
-                '昨天的巡检报告：\n· 任务：巡检路线 B-2 执行 4 次，夜间巡检 C-1 执行 1 次。\n· 告警：3 条，均已关闭。',
+            text: '昨天的巡检报告：\n· 任务：巡检路线 B-2 执行 4 次，夜间巡检 C-1 执行 1 次。\n· 告警：3 条，均已关闭。',
             at: y2,
           ),
         ],
@@ -790,7 +789,7 @@ class MockIntercomRepository implements IntercomRepository {
   final MockWorld world;
   final _state = MockStore(
     const IntercomState(
-      targetId: 'go2-01',
+      targetId: 'robot-01',
       presets: ['请让一下，谢谢', '此区域禁止进入', '巡检中，请勿触碰'],
     ),
   );
@@ -807,7 +806,7 @@ class MockIntercomRepository implements IntercomRepository {
         if (d.groupId == 'showroom' && d.status.isOnline) d.id,
     ];
     return [
-      for (final id in const ['go2-01', 'go2-02'])
+      for (final id in const ['robot-01', 'robot-02'])
         IntercomTarget(id: id, label: world.deviceName(id), deviceIds: [id]),
       IntercomTarget(
         id: 'hall',

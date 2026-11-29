@@ -1,4 +1,4 @@
-"""硬件后端接口（异步），与 Go2Agent 的 `robot.base.RobotAdapter` 协议对齐。
+"""机器人适配器接口（异步）。
 
 新增机型 / 执行层只需实现 RobotBackend。所有方法都可能抛 AdapterError，
 错误信息会通过 ack.error 回传服务器并显示在前端指令日志里。
@@ -35,6 +35,7 @@ class CameraFrame:
 
 class RobotBackend(ABC):
     capabilities: ClassVar[tuple[str, ...]] = ()
+    default_estop_mode: ClassVar[str] = "stop"
     limits: VelocityLimits = VelocityLimits()
 
     @abstractmethod
@@ -48,43 +49,54 @@ class RobotBackend(ABC):
     def info(self) -> dict[str, Any]:
         """{model, firmware, sn, ip}"""
 
-    @abstractmethod
     async def move(self, vx: float, vy: float, wz: float) -> None:
         """发送一次速度指令（调用方负责持续刷新与停止）。"""
+        raise AdapterError("设备不支持速度控制")
 
     @abstractmethod
     async def stop(self) -> None:
-        """停止运动并取消正在执行的技能，保持姿态。"""
+        """停止运动并取消正在执行的技能。"""
 
-    @abstractmethod
     async def damp(self) -> None:
-        """阻尼模式：电机卸力（软件急停）。"""
+        """可选阻尼急停。默认执行适配器的安全停止。"""
+        await self.stop()
 
-    @abstractmethod
-    async def set_mode(self, mode: str) -> None: ...
+    async def emergency_stop(self, mode: str) -> None:
+        if (mode or self.default_estop_mode) == "damp":
+            await self.damp()
+        else:
+            await self.stop()
+
+    async def set_mode(self, mode: str) -> None:
+        raise AdapterError(f"设备不支持运动模式 {mode}")
 
     async def set_speed_level(self, level: str) -> None:
         """可选：机器人自带速度档位。默认只由 Controller 限幅。"""
 
-    @abstractmethod
     async def action(self, name: str, params: dict[str, Any]) -> None:
         """执行一个技能 / 预置动作。"""
+        raise AdapterError(f"设备不支持动作 {name}")
 
     def skills(self) -> list[dict[str, Any]]:
-        """可用技能目录：[{name, description, tags, motion}]，上报给服务器供前端展示。
-        motion=True 表示会让设备运动（急停中前端禁用，智能体不得设为自动执行）。"""
+        """上报技能目录 [{name, description, tags, motion, control?}]，字段定义见 API 文档。"""
         return []
 
     def sensors(self) -> dict[str, Any] | None:
-        """传感器描述 {lidar, cameras[{name, detail, health, hz}], topics[...]}，前端感知页展示。"""
+        """传感器描述。可播放的 cameras 项有 id、name、detail、health、hz；第一项为默认视频。"""
         return None
+
+    def camera_stream_ids(self) -> tuple[str, ...]:
+        if "webrtc" not in self.capabilities:
+            return ()
+        sensors = self.sensors() or {}
+        return tuple(camera["id"] for camera in sensors.get("cameras", ()) if camera.get("id"))
 
     async def pointcloud(self) -> list[tuple[float, float]] | None:
         """当前点云的二维投影（米，机器人坐标系 +y 朝前、+x 朝右）；不支持返回 None。"""
         return None
 
-    def camera_frame(self, stream: str = "front") -> CameraFrame | None:
-        """非阻塞读取 Go2Agent 已采集的最新 JPEG；不在控制事件循环采集。"""
+    def camera_frame(self, stream: str) -> CameraFrame | None:
+        """非阻塞读取指定相机已采集的最新 JPEG。"""
         return None
 
     def lidar_info(self) -> dict[str, Any] | None:

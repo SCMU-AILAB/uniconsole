@@ -22,6 +22,7 @@ class TermSession {
   final String deviceId;
   final String kind;
   final List<TerminalLine> lines;
+  String get prompt => '$deviceId:~';
 
   TermSession add(List<TerminalLine> more) =>
       TermSession(deviceId, kind, [...lines, ...more]);
@@ -31,18 +32,15 @@ class TermSession {
 
 class MaintenanceUiState {
   const MaintenanceUiState({
-    this.picked = const {'go2-02', 'g1-01'},
+    this.picked = const {},
     this.level,
     this.logDevice,
-    this.sessions = const [
-      TermSession('go2-01', 'ssh'),
-      TermSession('go2-03', 'journalctl'),
-    ],
+    this.sessions = const [],
     this.tab = 0,
     this.notice,
   });
 
-  /// 勾选的设备（设计稿默认 Bravo、Echo；Foxtrot 正在升级，锁定为已选）。
+  /// 勾选的设备。
   final Set<String> picked;
 
   /// 日志级别筛选，null 为全部。
@@ -76,13 +74,20 @@ class MaintenanceUiState {
 class MaintenanceUi extends Notifier<MaintenanceUiState> {
   @override
   MaintenanceUiState build() {
+    if (ref.watch(liveRobotProvider) != null) return const MaintenanceUiState();
     // 两个初始会话的开场输出（设计稿终端里的内容）。
     Future.microtask(() async {
       await _run(0, 'systemctl status uniconsole-agent');
       await _run(0, 'df -h /data');
       await _run(1, 'journalctl -u uniconsole-agent -n 5');
     });
-    return const MaintenanceUiState();
+    return const MaintenanceUiState(
+      picked: {'robot-02', 'robot-07'},
+      sessions: [
+        TermSession('robot-01', 'ssh'),
+        TermSession('robot-03', 'journalctl'),
+      ],
+    );
   }
 
   void toggle(String id) {
@@ -131,8 +136,7 @@ class MaintenanceUi extends Notifier<MaintenanceUiState> {
       _replace(i, s.clear());
       return;
     }
-    final prompt = 'unitree@${s.deviceId}:~';
-    _replace(i, s.add([TerminalLine(cmd, prompt: prompt)]));
+    _replace(i, s.add([TerminalLine(cmd, prompt: s.prompt)]));
     final out = await ref
         .read(maintenanceRepositoryProvider)
         .run(s.deviceId, cmd);
@@ -148,8 +152,6 @@ final maintenanceUiProvider =
     NotifierProvider.autoDispose<MaintenanceUi, MaintenanceUiState>(
       MaintenanceUi.new,
     );
-
-String _shortModel(String m) => m.replaceFirst('Unitree ', '');
 
 /// 维护窗口设置：每天的开始时刻与时长（固件升级、重启只在窗口内进行）。
 Future<void> showWindowDialog(BuildContext context, WidgetRef ref) async {
@@ -366,7 +368,7 @@ class FirmwareCard extends ConsumerWidget {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
-                      '最新：机身固件 ${release.latest['Unitree Go2 EDU'] ?? ''} · UniConsole Agent ${release.agentVersion}',
+                      'UniConsole Agent ${release.agentVersion}',
                       style: t.subhead.copyWith(color: c.secondaryLabel),
                     ),
                     Pressable(
@@ -377,6 +379,8 @@ class FirmwareCard extends ConsumerWidget {
                           content: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
+                              for (final entry in release.latest.entries)
+                                Text('${entry.key} · ${entry.value}'),
                               for (final n in release.notes)
                                 Padding(
                                   padding: const EdgeInsets.only(
@@ -548,7 +552,7 @@ class FirmwareCard extends ConsumerWidget {
                                         ),
                                       ),
                                       Text(
-                                        _shortModel(d?.model ?? ''),
+                                        d?.model ?? '',
                                         style: t.caption.copyWith(
                                           color: c.secondaryLabel,
                                         ),
@@ -895,7 +899,7 @@ class _TerminalCardState extends ConsumerState<TerminalCard> {
                     },
                   ),
         ],
-        inputPrompt: session == null ? null : 'unitree@${session.deviceId}:~',
+        inputPrompt: session?.prompt,
         input: session == null
             ? null
             : Material(

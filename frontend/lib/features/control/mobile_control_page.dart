@@ -96,11 +96,17 @@ class _Landscape extends ConsumerWidget {
     final d = device;
     final ui = ref.watch(controlUiProvider(d.id));
     final live = ref.watch(liveRobotProvider) != null;
-    final cameras = live ? [Camera.front] : _cams;
+    final streams = live
+        ? ref.watch(sensorStatusProvider(d.id)).value?.cameraStreams ??
+              const <String, String>{}
+        : const <String, String>{};
+    final streamId = ui.selectedStream(streams);
     final input = ref.watch(controlInputProvider(d.id));
     final notifier = ref.read(controlInputProvider(d.id).notifier);
     final tm = gate.online ? ref.watch(telemetryProvider(d.id)).value : null;
-    final mode = tm?.mode == null ? null : MotionMode.values.byName(tm!.mode!);
+    final mode = MotionMode.values.asNameMap()[tm?.mode];
+    final avoid = ui.assistValues[AssistRole.avoid] ?? (live ? null : true);
+    final avoidControl = AssistRole.avoid.controlFor(d, demo: !live);
     final pad = MediaQuery.paddingOf(context);
     // 刘海一侧至少留 52pt（设计稿 50，按 4pt 网格取 52）。
     final side = math.max(AppSpacing.x8 + AppSpacing.x5, pad.left);
@@ -164,7 +170,11 @@ class _Landscape extends ConsumerWidget {
       children: [
         Positioned.fill(
           child: live
-              ? CameraFeed(deviceId: d.id, online: gate.online)
+              ? CameraFeed(
+                  deviceId: d.id,
+                  online: gate.online,
+                  streamId: streamId,
+                )
               : CustomPaint(
                   painter: _PerspectiveGrid(c.hudText.withValues(alpha: 0.08)),
                 ),
@@ -250,14 +260,20 @@ class _Landscape extends ConsumerWidget {
           left: 0,
           right: 0,
           child: Center(
-            child: HudSegmented<Camera>(
-              semanticLabel: '摄像头',
-              options: [for (final cam in cameras) (cam, cam.short)],
-              value: cameras.contains(ui.camera) ? ui.camera : Camera.front,
-              onChanged: (cam) => ref
-                  .read(controlUiProvider(d.id).notifier)
-                  .update((s) => s.copyWith(camera: cam)),
-            ),
+            child: live
+                ? LiveCameraPicker(
+                    deviceId: d.id,
+                    streams: streams,
+                    streamId: streamId,
+                  )
+                : HudSegmented<Camera>(
+                    semanticLabel: '摄像头',
+                    options: [for (final cam in _cams) (cam, cam.short)],
+                    value: _cams.contains(ui.camera) ? ui.camera : Camera.front,
+                    onChanged: (cam) => ref
+                        .read(controlUiProvider(d.id).notifier)
+                        .update((s) => s.copyWith(camera: cam)),
+                  ),
           ),
         ),
         // 右上：急停
@@ -337,26 +353,25 @@ class _Landscape extends ConsumerWidget {
           ),
         ),
         // 右下：姿态 + 转向摇杆
-        Positioned(
-          right: side + AppSpacing.x2 + 136 + AppSpacing.x5,
-          bottom: AppSpacing.x7 + AppSpacing.half,
-          child: Column(
-            children: [
-              for (final m in _modes) ...[
-                chip(
-                  m.label,
-                  mode == m,
-                  gate.online && gate.holds && !gate.estop
-                      ? () => actions.setMode(m)
-                      : null,
-                  width: 72,
-                  accent: true,
-                ),
-                if (m != _modes.last) const SizedBox(height: AppSpacing.x2),
+        if (d.supportsPostureModes)
+          Positioned(
+            right: side + AppSpacing.x2 + 136 + AppSpacing.x5,
+            bottom: AppSpacing.x7 + AppSpacing.half,
+            child: Column(
+              children: [
+                for (final m in _modes) ...[
+                  chip(
+                    m.label,
+                    mode == m,
+                    gate.canAct ? () => actions.setMode(m) : null,
+                    width: 72,
+                    accent: true,
+                  ),
+                  if (m != _modes.last) const SizedBox(height: AppSpacing.x2),
+                ],
               ],
-            ],
+            ),
           ),
-        ),
         Positioned(
           right: side + AppSpacing.x2,
           bottom: AppSpacing.x6 + AppSpacing.half,
@@ -401,14 +416,27 @@ class _Landscape extends ConsumerWidget {
                       ),
                       const SizedBox(width: AppSpacing.x3),
                     ],
-                    const Text('避障 '),
-                    Text(
-                      ui.avoid ? '开' : '关',
-                      style: t.caption.copyWith(
-                        color: ui.avoid ? c.switchOn : c.hudSecondary,
-                        fontWeight: FontWeight.w600,
+                    if (avoidControl?.interaction == 'button')
+                      Pressable(
+                        onTap: gate.canAct
+                            ? () => actions.runSkill(avoidControl!.name)
+                            : null,
+                        builder: (context, _) => Text(
+                          AssistRole.avoid.buttonLabel,
+                          style: t.caption.copyWith(color: c.hudText),
+                        ),
                       ),
-                    ),
+                    if (avoidControl?.interaction == 'toggle' &&
+                        avoid != null) ...[
+                      const Text('避障 '),
+                      Text(
+                        avoid ? '开' : '关',
+                        style: t.caption.copyWith(
+                          color: avoid ? c.switchOn : c.hudSecondary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

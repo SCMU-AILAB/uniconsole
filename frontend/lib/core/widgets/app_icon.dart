@@ -64,6 +64,9 @@ enum AppIcons {
   humanoid(
     '<circle cx="12" cy="4.5" r="2"/><path d="M8.5 8.5h7l-1 6.5h-5z"/><path d="M9.5 15l-1 6M14.5 15l1 6M8.5 9l-2.5 5M15.5 9l2.5 5"/>',
   ),
+  wheeled(
+    '<rect x="3" y="6" width="18" height="9" rx="2"/><circle cx="7" cy="17" r="2"/><circle cx="17" cy="17" r="2"/>',
+  ),
   stop('<path d="M8 3h8l5 5v8l-5 5H8l-5-5V8z"/><path d="M9 9l6 6M15 9l-6 6"/>'),
   stopAlert(
     '<path d="M8 3h8l5 5v8l-5 5H8l-5-5V8z"/><path d="M12 8v5M12 16h.01"/>',

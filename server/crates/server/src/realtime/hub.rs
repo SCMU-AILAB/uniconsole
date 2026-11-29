@@ -248,7 +248,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_and_ack() {
         let hub = Arc::new(Hub::new());
-        let (_conn, mut rx) = hub.register_robot("go2-01");
+        let (_conn, mut rx) = hub.register_robot("robot-01");
 
         let h = hub.clone();
         let robot = tokio::spawn(async move {
@@ -264,7 +264,7 @@ mod tests {
         });
 
         let (_, ack) = hub
-            .dispatch("go2-01", Command::Stop, Some(Duration::from_millis(500)))
+            .dispatch("robot-01", Command::Stop, Some(Duration::from_millis(500)))
             .await
             .unwrap();
         assert!(ack.unwrap().ok);
@@ -279,9 +279,9 @@ mod tests {
             Err(AppError::RobotOffline(_))
         ));
 
-        let (_conn, _rx) = hub.register_robot("go2-02");
+        let (_conn, _rx) = hub.register_robot("robot-02");
         assert!(matches!(
-            hub.dispatch("go2-02", Command::Stop, Some(Duration::from_millis(20)))
+            hub.dispatch("robot-02", Command::Stop, Some(Duration::from_millis(20)))
                 .await,
             Err(AppError::Timeout)
         ));
@@ -290,9 +290,9 @@ mod tests {
     #[test]
     fn reconnect_keeps_new_connection() {
         let hub = Hub::new();
-        let (old, _rx1) = hub.register_robot("go2-01");
-        let (_new, _rx2) = hub.register_robot("go2-01");
-        assert!(!hub.unregister_robot("go2-01", old));
-        assert!(hub.is_online("go2-01"));
+        let (old, _rx1) = hub.register_robot("robot-01");
+        let (_new, _rx2) = hub.register_robot("robot-01");
+        assert!(!hub.unregister_robot("robot-01", old));
+        assert!(hub.is_online("robot-01"));
     }
 }

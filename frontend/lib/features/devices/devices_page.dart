@@ -110,6 +110,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       return [
         d.name,
         d.code,
+        d.model,
+        d.kind.label,
         user,
         owner,
       ].any((s) => s.toLowerCase().contains(q));
@@ -166,7 +168,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       options: [for (final f in DeviceFilter.values) SegmentOption(f, f.label)],
     );
     final search = SearchField(
-      hint: mobile ? '搜索' : '搜索名称、编号、使用者',
+      hint: mobile ? '搜索' : '搜索设备、类型或使用者',
       semanticLabel: '搜索设备',
       width: mobile ? null : 200,
       mobile: mobile,

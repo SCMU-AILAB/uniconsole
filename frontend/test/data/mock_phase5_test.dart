@@ -45,9 +45,9 @@ void main() {
     });
 
     test('远程趴下走急停通道：不需要控制权', () async {
-      expect(world.leases.holds('go2-03'), isFalse);
+      expect(world.leases.holds('robot-03'), isFalse);
       await world.alerts.remoteDown('a1');
-      expect(world.fleet.robot('go2-03')!.estop, isTrue);
+      expect(world.fleet.robot('robot-03')!.estop, isTrue);
       expect(world.alerts.alert('a1')!.events.last.tone, EventTone.critical);
     });
 
@@ -149,46 +149,46 @@ void main() {
   group('设备运维', () {
     test('初始状态与设计稿一致', () {
       FirmwareState st(String id) => world.maintenance.status(id)!.state;
-      expect(st('go2-01'), FirmwareState.waitingTask);
-      expect(st('go2-02'), FirmwareState.available);
-      expect(st('go2-03'), FirmwareState.failed);
-      expect(st('b2-01'), FirmwareState.latest);
-      expect(st('go2-04'), FirmwareState.upgrading);
-      expect(world.maintenance.status('go2-04')!.progress, 0.62);
-      expect(st('go2-05'), FirmwareState.waitingOnline);
+      expect(st('robot-01'), FirmwareState.waitingTask);
+      expect(st('robot-02'), FirmwareState.available);
+      expect(st('robot-03'), FirmwareState.failed);
+      expect(st('robot-06'), FirmwareState.latest);
+      expect(st('robot-04'), FirmwareState.upgrading);
+      expect(world.maintenance.status('robot-04')!.progress, 0.62);
+      expect(st('robot-05'), FirmwareState.waitingOnline);
     });
 
     test('灰度升级：会话中的设备等任务结束，其余排队，正在升级的完成后并行', () async {
-      await world.maintenance.upgrade(['go2-02', 'g1-01']);
+      await world.maintenance.upgrade(['robot-02', 'robot-07']);
       FirmwareState st(String id) => world.maintenance.status(id)!.state;
-      expect(st('g1-01'), FirmwareState.waitingTask);
-      expect(st('go2-02'), FirmwareState.queued);
+      expect(st('robot-07'), FirmwareState.waitingTask);
+      expect(st('robot-02'), FirmwareState.queued);
 
       // Foxtrot 从 62% 升到 100%，自检通过后 Bravo 开始升级。
       for (var i = 0; i < 20; i++) {
         world.maintenance.advance();
       }
-      expect(st('go2-04'), FirmwareState.latest);
-      expect(world.devices.device('go2-04')!.firmware, 'v1.1.8');
-      expect(st('go2-02'), FirmwareState.upgrading);
+      expect(st('robot-04'), FirmwareState.latest);
+      expect(world.devices.device('robot-04')!.firmware, 'v1.1.8');
+      expect(st('robot-02'), FirmwareState.upgrading);
       final logs = await world.maintenance.watchLogs().first;
       expect(logs.any((e) => e.message.contains('v1.1.8 installed')), isTrue);
     });
 
     test('电池：Delta 约 3 周后低于 80%', () async {
       final b = await world.maintenance.watchBattery().first;
-      final delta = b.firstWhere((x) => x.deviceId == 'b2-01');
+      final delta = b.firstWhere((x) => x.deviceId == 'robot-06');
       expect(delta.weeksUntil(80)!.round(), 3);
     });
 
     test('远程终端：离线设备连不上；未知命令报错', () async {
       expect(
-        (await world.maintenance.run('go2-05', 'uptime')).single.tone,
+        (await world.maintenance.run('robot-05', 'uptime')).single.tone,
         TerminalTone.error,
       );
-      final out = await world.maintenance.run('go2-01', 'rm -rf /');
+      final out = await world.maintenance.run('robot-01', 'rm -rf /');
       expect(out.single.text, contains('command not found'));
-      final df = await world.maintenance.run('go2-01', 'df -h /data');
+      final df = await world.maintenance.run('robot-01', 'df -h /data');
       expect(df.last.text, contains('/data'));
     });
   });

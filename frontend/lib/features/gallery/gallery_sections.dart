@@ -283,9 +283,9 @@ class TypographySection extends StatelessWidget {
       ('cardTitle 13', t.cardTitle, '机身姿态 IMU'),
       ('body 13', t.body, '巡检路线 B-2 · 第 3/8 点位'),
       ('subhead 12', t.subhead, '3 个分组 · 4 种型号'),
-      ('footnote 11.5', t.footnote, 'GO2-01 · Unitree Go2 EDU'),
+      ('footnote 11.5', t.footnote, 'ROBOT-01 · 巡检 Q4'),
       ('caption 11', t.caption, '机器人管理与联控'),
-      ('mono 11.5', t.mono, '14:32:08  sport.Move(vx=0.62, vy=0, wz=-0.15)'),
+      ('mono 11.5', t.mono, '14:32:08  move(vx=0.62, vy=0, wz=-0.15)'),
     ];
     final mobile = <(String, TextStyle, String)>[
       ('largeTitle 34', t.largeTitle, '设备'),
@@ -1069,7 +1069,7 @@ class _CardsSectionState extends State<CardsSection> {
     final devices = [
       (
         'Alpha',
-        'GO2-01 · Unitree Go2 EDU',
+        'ROBOT-01 · 巡检 Q4',
         StatusTone.busy,
         '任务中',
         '巡检路线 B-2 · 第 3/8 点位',
@@ -1082,7 +1082,7 @@ class _CardsSectionState extends State<CardsSection> {
       ),
       (
         'Charlie',
-        'GO2-03 · Unitree Go2 EDU',
+        'ROBOT-03 · 巡检 Q4',
         StatusTone.warning,
         '告警',
         '左后腿电机温度 68 °C，已降速',
@@ -1095,7 +1095,7 @@ class _CardsSectionState extends State<CardsSection> {
       ),
       (
         'Echo',
-        'G1-01 · Unitree G1',
+        'ROBOT-07 · 双足 H2',
         StatusTone.busy,
         '任务中',
         '联调会话 #12 · 编队跟随',
@@ -1423,9 +1423,9 @@ class ListsSection extends StatelessWidget {
                 const GroupedList(
                   header: '设备信息',
                   children: [
-                    GroupedListRow(title: '序列号', value: 'GO2E-24A0137'),
+                    GroupedListRow(title: '序列号', value: 'Q4-24A0137'),
                     GroupedListRow(title: '固件版本', value: 'v1.1.7'),
-                    GroupedListRow(title: 'IP 地址', value: '192.168.123.161'),
+                    GroupedListRow(title: 'IP 地址', value: '192.168.50.161'),
                     GroupedListRow(title: '最高电机温度', value: '42 °C'),
                     GroupedListRow(title: '运行时长', value: '3 小时 12 分'),
                   ],
@@ -1776,13 +1776,13 @@ class ChartsSection extends StatelessWidget {
         maxColumns: 2,
         children: [
           AppCard(
-            title: 'RL_calf 电机温度（°C）',
+            title: 'rear_left_calf 电机温度（°C）',
             trailing: Text(
               '近 30 分钟 · 红线为阈值',
               style: context.type.footnote.copyWith(color: c.secondaryLabel),
             ),
             child: LineChart(
-              semanticLabel: 'RL_calf 电机温度变化曲线，阈值 60 °C',
+              semanticLabel: 'rear_left_calf 电机温度变化曲线，阈值 60 °C',
               series: [ChartSeries(values: DemoData.motorTemp, fill: true)],
               threshold: 60,
               minY: 30,
@@ -1790,7 +1790,7 @@ class ChartsSection extends StatelessWidget {
             ),
           ),
           AppCard(
-            title: 'RL_calf 温度 · 速度',
+            title: 'rear_left_calf 温度 · 速度',
             child: LineChart(
               semanticLabel: '温度与速度曲线',
               background: false,
@@ -2475,7 +2475,7 @@ class LogsSection extends StatelessWidget {
               lines: [
                 for (final (t, m) in DemoData.commandLog) LogLine(m, time: t),
                 const LogLine(
-                  'RL_calf 温度 68 °C 超过阈值',
+                  'rear_left_calf 温度 68 °C 超过阈值',
                   time: '14:31:02',
                   level: LogLevel.warning,
                 ),
@@ -2495,7 +2495,7 @@ class LogsSection extends StatelessWidget {
             headerNote: '已二次验证 · 操作写入审计日志',
             lines: [
               LogLine.command(
-                'unitree@go2-01:~',
+                'operator@robot-01:~',
                 'systemctl status uniconsole-agent',
               ),
               LogLine('● uniconsole-agent.service — UniConsole Bridge'),
@@ -2504,7 +2504,7 @@ class LogsSection extends StatelessWidget {
                 level: LogLevel.success,
               ),
               LogLine('   Memory: 182.4M   CPU: 11.6%'),
-              LogLine.command('unitree@go2-01:~', 'df -h /data'),
+              LogLine.command('operator@robot-01:~', 'df -h /data'),
               LogLine('/dev/nvme0n1p3   229G   97G  121G  45% /data'),
             ],
           ),

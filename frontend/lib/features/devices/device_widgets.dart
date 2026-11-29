@@ -69,7 +69,12 @@ class DeviceKindIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => AppIcon(
-    kind == DeviceKind.dog ? AppIcons.dog : AppIcons.humanoid,
+    switch (kind) {
+      DeviceKind.dog => AppIcons.dog,
+      DeviceKind.humanoid => AppIcons.humanoid,
+      DeviceKind.wheeled => AppIcons.wheeled,
+      DeviceKind.other => AppIcons.devices,
+    },
     size: size,
     color: color ?? context.colors.tertiaryLabel,
     strokeWidth: strokeWidth,

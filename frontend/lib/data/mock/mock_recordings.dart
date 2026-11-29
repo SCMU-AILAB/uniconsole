@@ -49,7 +49,7 @@ class MockRecordingRepository implements RecordingRepository {
       cloud.add(Offset((px - 50) / 100 * 8, (55 - py) / 100 * 8));
     }
     return RecordingSamples(
-      chartTitle: source == 'r1' ? 'RL_calf 温度 · 速度' : '最高电机温度 · 速度',
+      chartTitle: source == 'r1' ? 'rear_left_calf 温度 · 速度' : '最高电机温度 · 速度',
       temperature: temp,
       velocity: vel,
       trajectory: MockOpsData.trajectories[source] ?? const [],

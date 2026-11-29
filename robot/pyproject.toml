@@ -1,7 +1,7 @@
 [project]
 name = "uniagent"
 version = "0.1.0"
-description = "UniConsole 机器人端代理：FastAPI 宿主 + WebSocket 外连服务器，Go2 执行层复用 Go2Agent"
+description = "UniConsole 机器人端代理，提供统一的安全控制、传感器与设备适配器接口"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -20,6 +20,11 @@ video = [
 
 [project.scripts]
 uniagent = "uniagent.__main__:main"
+
+[project.entry-points."uniagent.adapters"]
+mock = "uniagent.adapters.mock:create"
+unitree = "uniagent.adapters.unitree:create"
+go2agent = "uniagent.adapters.unitree:create"  # 兼容旧部署的 ADAPTER 配置
 
 [dependency-groups]
 dev = ["httpx>=0.27", "pytest>=8", "ruff>=0.6"]

@@ -119,7 +119,7 @@ void main() {
     expect(find.byType(ControlPage), findsOneWidget);
     expect(
       tester.widget<ControlPage>(find.byType(ControlPage)).deviceId,
-      'go2-01',
+      'robot-01',
     );
     expect(
       tester.widget<AppSidebar>(find.byType(AppSidebar)).selectedId,

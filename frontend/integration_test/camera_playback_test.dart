@@ -63,10 +63,8 @@ void main() {
           .timeout(const Duration(seconds: 15));
       final sensors = await repo.watchStatus(_device).first;
       debugPrint('camera e2e: received device status');
-      expect(
-        sensors.cameras.any((c) => c.id == 'front' || c.name == 'front'),
-        true,
-      );
+      final streamId = sensors.cameraStreams.keys.firstOrNull;
+      expect(streamId, isNotNull, reason: '设备须提供可播放的相机');
       // A separate normal app window may own focus during automated runs.
       // Set the test lifecycle explicitly; production focus handling is intact.
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -78,6 +76,7 @@ void main() {
             body: CameraPlayer(
               signaling: repo,
               deviceId: _device,
+              streamId: streamId!,
               online: true,
               connected: true,
               peerFactory: () =>
@@ -153,7 +152,7 @@ void main() {
                   rings: const [1, 2, 4],
                   rangeMeters: 8,
                   showHeading: true,
-                  label: 'Go2 实时雷达点云',
+                  label: '实时雷达点云',
                 ),
               ),
             ),

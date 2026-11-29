@@ -62,7 +62,7 @@ class Alert {
   final String title;
   final String deviceId;
 
-  /// 曲线标题，如「RL_calf 电机温度（°C）」。
+  /// 曲线标题，如「rear_left_calf 电机温度（°C）」。
   final String metric;
   final DateTime createdAt;
 

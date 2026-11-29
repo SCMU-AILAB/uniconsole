@@ -30,10 +30,11 @@ Send = Callable[[BaseModel], Awaitable[None]]
 class CameraTrack(VideoStreamTrack):
     FRAME_TIMEOUT_SECONDS = 5.0
 
-    def __init__(self, backend: RobotBackend, settings: Settings, failed: Callable[[], None]):
+    def __init__(self, backend: RobotBackend, settings: Settings, stream: str, failed: Callable[[], None]):
         super().__init__()
         self.backend = backend
         self.settings = settings
+        self.stream = stream
         self.failed = failed
         self._seq = -1
         self._last_sent = 0.0
@@ -56,7 +57,7 @@ class CameraTrack(VideoStreamTrack):
                 self.failed()
                 self.stop()
                 break
-            frame = self.backend.camera_frame("front")
+            frame = self.backend.camera_frame(self.stream)
             if frame is not None and frame.seq != self._seq and now - frame.stamp < 2:
                 await asyncio.sleep(max(0, self._last_sent + 1 / self.settings.video_fps - now))
                 try:
@@ -80,6 +81,7 @@ class CameraTrack(VideoStreamTrack):
 @dataclass
 class Session:
     pc: RTCPeerConnection
+    stream: str
     task: asyncio.Task | None = None
     ice_task: asyncio.Task | None = None
     timeout_task: asyncio.Task | None = None
@@ -93,8 +95,7 @@ class VideoSessions:
     def __init__(self, backend: RobotBackend, settings: Settings, send: Send):
         self.backend, self.settings, self.send = backend, settings, send
         self.sessions: dict[str, Session] = {}
-        self._source: CameraTrack | None = None
-        self._relay: MediaRelay | None = None
+        self._sources: dict[str, tuple[CameraTrack, MediaRelay]] = {}
         self._cleanup: set[asyncio.Task] = set()
 
     def _spawn(self, coro) -> None:
@@ -121,10 +122,12 @@ class VideoSessions:
         if msg.session_id in self.sessions:
             self._spawn(self.close(msg.session_id, "视频会话已存在，请重新连接"))
             return
-        if "webrtc" not in self.backend.capabilities:
+        streams = self.backend.camera_stream_ids()
+        requested = msg.streams or streams[:1]
+        if not streams:
             reason = "机器人端相机未启用"
-        elif msg.streams != ["front"]:
-            reason = "设备仅支持前置相机 front"
+        elif len(requested) != 1 or requested[0] not in streams:
+            reason = "请从设备公布的相机中选择一路视频"
         elif len(self.sessions) >= self.settings.video_max_sessions:
             reason = "相机观看人数已达上限"
         else:
@@ -138,7 +141,7 @@ class VideoSessions:
             if s.get("urls")
         ]
         pc = RTCPeerConnection(RTCConfiguration(iceServers=servers))
-        session = Session(pc)
+        session = Session(pc, requested[0])
         self.sessions[msg.session_id] = session
 
         @pc.on("connectionstatechange")
@@ -158,10 +161,15 @@ class VideoSessions:
                 await pc.setRemoteDescription(RTCSessionDescription(sdp=msg.sdp, type="offer"))
                 for transceiver in pc.getTransceivers():
                     transceiver.direction = "sendonly" if transceiver.kind == "video" else "inactive"
-                if self._source is None or self._source.readyState != "live":
-                    self._source = CameraTrack(self.backend, self.settings, self._camera_failed)
-                    self._relay = MediaRelay()
-                session.track = self._relay.subscribe(self._source, buffered=False)
+                stream = session.stream
+                pair = self._sources.get(stream)
+                if pair is None or pair[0].readyState != "live":
+                    source = CameraTrack(
+                        self.backend, self.settings, stream, lambda: self._camera_failed(stream)
+                    )
+                    pair = self._sources[stream] = (source, MediaRelay())
+                source, relay = pair
+                session.track = relay.subscribe(source, buffered=False)
                 pc.addTrack(session.track)
                 session.ice_task = asyncio.create_task(self._consume_ice(session))
                 await pc.setLocalDescription(await pc.createAnswer())
@@ -203,9 +211,10 @@ class VideoSessions:
             except (ValueError, AssertionError, TypeError, KeyError, IndexError):
                 log.debug("忽略无效的视频 ICE candidate")
 
-    def _camera_failed(self) -> None:
-        for session_id in list(self.sessions):
-            self._spawn(self.close(session_id, "相机暂时没有新画面，请重试"))
+    def _camera_failed(self, stream: str) -> None:
+        for session_id, session in self.sessions.items():
+            if session.stream == stream:
+                self._spawn(self.close(session_id, "相机暂时没有新画面，请重试"))
 
     async def close(self, session_id: str, reason: str | None = None) -> None:
         session = self.sessions.pop(session_id, None)
@@ -218,9 +227,10 @@ class VideoSessions:
         if session.track is not None:
             session.track.stop()
         await session.pc.close()
-        if not self.sessions and self._source is not None:
-            self._source.stop()
-            self._source, self._relay = None, None
+        if all(s.stream != session.stream for s in self.sessions.values()):
+            pair = self._sources.pop(session.stream, None)
+            if pair is not None:
+                pair[0].stop()
         if reason is not None:
             await self._notify(WebrtcCloseUp(session_id=session_id, reason=reason))
 

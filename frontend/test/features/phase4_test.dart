@@ -36,14 +36,14 @@ void main() {
       final container = await open(tester, location: Routes.fleet('s12'));
       await tapText(tester, 'Bravo');
       expect(find.text('3 台已同步 · 时钟偏差 ≤ 3 ms'), findsOneWidget);
-      final lease = container.read(leaseProvider('go2-02'))!;
+      final lease = container.read(leaseProvider('robot-02'))!;
       expect(lease.holderKind, LeaseHolderKind.session);
 
       await tapText(tester, '全体站立');
       await tester.pump(const Duration(milliseconds: 200));
       await settle(tester);
       final receipt = container.read(fleetSessionProvider('s12'))!.lastReceipt!;
-      expect(receipt.acks.map((a) => a.deviceId), contains('go2-02'));
+      expect(receipt.acks.map((a) => a.deviceId), contains('robot-02'));
       expect(
         find.text('回执 ${receipt.acks.last.latency!.inMilliseconds} ms'),
         findsWidgets,
@@ -61,8 +61,8 @@ void main() {
       final container = await open(tester, location: Routes.fleet('s12'));
       await tester.sendKeyEvent(LogicalKeyboardKey.space);
       await settle(tester);
-      expect(container.read(estopProvider('g1-01')).value, isTrue);
-      expect(container.read(estopProvider('go2-04')).value, isTrue);
+      expect(container.read(estopProvider('robot-07')).value, isTrue);
+      expect(container.read(estopProvider('robot-04')).value, isTrue);
       expect(find.text('2 台设备急停中 · 运动指令已禁用'), findsOneWidget);
       PrimaryButton stand() => tester.widget<PrimaryButton>(
         find.widgetWithText(PrimaryButton, '全体站立'),
@@ -78,7 +78,7 @@ void main() {
       );
       await tester.sendKeyEvent(LogicalKeyboardKey.space);
       await settle(tester);
-      expect(container.read(estopProvider('g1-01')).value, isFalse);
+      expect(container.read(estopProvider('robot-07')).value, isFalse);
       expect(stand().onPressed, isNotNull);
       await close(tester);
     });
@@ -130,7 +130,7 @@ void main() {
         find.text('已批准：Alpha 的控制权已转移给 林悦，你的操控页面将切换为只读观看。'),
         findsOneWidget,
       );
-      expect(container.read(holdsLeaseProvider('go2-01')), isFalse);
+      expect(container.read(holdsLeaseProvider('robot-01')), isFalse);
       expect(container.read(fleetSummaryProvider).pendingLeaseRequests, 0);
       expect(find.text('暂无申请'), findsOneWidget);
       await close(tester);
@@ -152,7 +152,7 @@ void main() {
       expect(confirm().onPressed, isNotNull);
       await tester.tap(find.widgetWithText(DestructiveButton, '强制收回').last);
       await settle(tester);
-      expect(container.read(leaseProvider('go2-03')), isNull);
+      expect(container.read(leaseProvider('robot-03')), isNull);
       expect(find.textContaining('已强制收回 周明'), findsOneWidget);
       await close(tester);
     });
@@ -163,7 +163,7 @@ void main() {
       await settle(tester);
       await tester.enterText(find.byType(TextField).first, '夜巡前交给任务');
       await tapText(tester, '转移');
-      final l = container.read(leaseProvider('go2-01'))!;
+      final l = container.read(leaseProvider('robot-01'))!;
       expect(l.holderKind, LeaseHolderKind.task);
       expect(find.textContaining('已转移：Alpha 的控制权已交给 任务调度'), findsOneWidget);
       await close(tester);
@@ -183,7 +183,7 @@ void main() {
       expect(find.textContaining('6 台在线设备已进入阻尼模式'), findsOneWidget);
       bool estop(String id) =>
           container.read(mockWorldProvider).fleet.robot(id)!.estop;
-      expect(estop('go2-01'), isTrue);
+      expect(estop('robot-01'), isTrue);
       expect(container.read(fleetSessionProvider('s12'))!.paused, isTrue);
 
       await tester.tap(find.widgetWithText(EmergencyStopButton, '解除全局急停'));
@@ -192,7 +192,7 @@ void main() {
       await tester.tap(find.widgetWithText(PrimaryButton, '解除急停'));
       await settle(tester);
       expect(find.text('全局急停已触发'), findsNothing);
-      expect(estop('go2-01'), isFalse);
+      expect(estop('robot-01'), isFalse);
       await close(tester);
     });
 
@@ -206,7 +206,7 @@ void main() {
       await settle(tester);
       expect(container.read(safetyProvider).value!.globalEstop, isTrue);
       expect(
-        container.read(mockWorldProvider).fleet.robot('g1-01')!.estop,
+        container.read(mockWorldProvider).fleet.robot('robot-07')!.estop,
         isTrue,
       );
       await close(tester);

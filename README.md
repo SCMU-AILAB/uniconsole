@@ -1,19 +1,19 @@
 # UniConsole
 
-宇树（Unitree）机器人管理与群控平台：单机操控、多机联调、控制权租约、安全策略与急停、告警、任务与审计。
+通用机器人管理与群控平台，覆盖单机操控、多机联调、控制权租约、安全策略与急停、告警、任务与审计。
 
 ```
 ┌──────────────────────┐   WebSocket 外连    ┌──────────────────────────┐   REST + WebSocket   ┌──────────────────┐
 │ robot/  机器人代理    │ ─────────────────▶ │ server/  后端服务          │ ◀─────────────────── │ frontend/  客户端 │
 │ Python · FastAPI · uv │   遥测 / 指令 / 回执 │ Rust · axum · PostgreSQL  │   设备 / 租约 / 告警   │ Flutter          │
-│ 执行层：Go2Agent      │                    │                          │   实时遥测 / 摇杆      │ 桌面 + 移动       │
+│ 可插拔设备适配器       │                    │                          │   实时遥测 / 摇杆      │ 桌面 + 移动       │
 └──────────────────────┘                    └──────────────────────────┘                      └──────────────────┘
 ```
 
 | 目录 | 说明 | 技术栈 |
 |---|---|---|
 | [`server/`](server/) | 中枢服务：鉴权与权限、设备与实时状态、控制权租约、急停与安全策略、告警引擎、多机联调、审计 | Rust（Cargo workspace）· axum · tokio · sqlx · PostgreSQL |
-| [`robot/`](robot/) | 运行在机器人上的代理：外连服务器、安全看门狗、本地调试 API；Go2 执行层复用 [Go2Agent](https://github.com/SCMU-AILAB/Go2Agent) 的 Skill Runtime | Python 3.12 · FastAPI · uv |
+| [`robot/`](robot/) | 运行在机器人上的代理：外连服务器、安全看门狗、本地调试 API 与硬件适配器接口 | Python 3.12 · FastAPI · uv |
 | [`frontend/`](frontend/) | 跨平台控制台（macOS / Windows / Linux / iOS / Android），设计稿见 `frontend/design/` | Flutter · Riverpod |
 
 接口与实时协议：[`server/docs/API.md`](server/docs/API.md)。
@@ -43,17 +43,17 @@ cargo run                        # 自动执行数据库迁移，监听 :8080
 TOKEN=$(curl -s localhost:8080/api/v1/auth/login -H 'content-type: application/json' \
   -d '{"handle":"kanade","password":"<BOOTSTRAP_PASSWORD>"}' | jq -r .token)
 curl -s localhost:8080/api/v1/devices -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-  -d '{"id":"go2-01","name":"Alpha","code":"GO2-01","model":"Unitree Go2 EDU","kind":"dog"}' | jq -r .token
+  -d '{"id":"robot-01","name":"Alpha","code":"ROBOT-01","model":"Patrol R1","kind":"dog"}' | jq -r .token
 ```
 
 ```bash
 cd robot
 uv sync
-cp .env.example .env             # 填 DEVICE_ID=go2-01 与上一步的 DEVICE_TOKEN
+cp .env.example .env             # 填 DEVICE_ID=robot-01 与上一步的 DEVICE_TOKEN
 uv run uniagent                  # ADAPTER=mock：模拟机器人，持续上报遥测
 ```
 
-真机（Go2）：`uv sync --extra go2`，并设置 `ADAPTER=go2agent`、`NETWORK_INTERFACE=eth0`，详见 [`robot/README.md`](robot/README.md)。
+真机通过设备适配器接入，新增机型可实现 `RobotBackend` 并注册适配器。详见 [机器人接入指南](robot/README.md)。
 
 ### 4. 前端
 

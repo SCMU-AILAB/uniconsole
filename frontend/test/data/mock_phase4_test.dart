@@ -12,46 +12,46 @@ void main() {
 
   group('控制权', () {
     test('批准申请：控制权转移给申请人，队列清空，原持有者变为只读', () async {
-      expect(world.leases.holds('go2-01'), isTrue);
-      await world.leases.approve('go2-01', 'r1');
-      final l = world.leases.lease('go2-01')!;
+      expect(world.leases.holds('robot-01'), isTrue);
+      await world.leases.approve('robot-01', 'r1');
+      final l = world.leases.lease('robot-01')!;
       expect(l.holderId, 'linyue');
       expect(l.queue, isEmpty);
-      expect(world.leases.holds('go2-01'), isFalse);
+      expect(world.leases.holds('robot-01'), isFalse);
       // 已处理的申请不能再处理（409）。
       expect(
-        () => world.leases.deny('go2-01', 'r1'),
+        () => world.leases.deny('robot-01', 'r1'),
         throwsA(isA<LeaseException>()),
       );
     });
 
     test('拒绝申请：持有者不变，申请移出队列', () async {
-      await world.leases.deny('go2-01', 'r1');
-      expect(world.leases.lease('go2-01')!.holderId, 'kanade');
-      expect(world.leases.lease('go2-01')!.queue, isEmpty);
+      await world.leases.deny('robot-01', 'r1');
+      expect(world.leases.lease('robot-01')!.holderId, 'kanade');
+      expect(world.leases.lease('robot-01')!.queue, isEmpty);
     });
 
     test('强制收回只允许设备管理者和平台管理员', () async {
       final user = MockWorld(currentUserId: 'chenyi');
       addTearDown(user.dispose);
       await expectLater(
-        user.leases.forceRelease('go2-01', reason: '测试'),
+        user.leases.forceRelease('robot-01', reason: '测试'),
         throwsA(
           isA<LeaseException>().having((e) => e.code, 'code', 'forbidden'),
         ),
       );
-      await world.leases.forceRelease('go2-03', reason: '电机过热，现场处理');
-      expect(world.leases.lease('go2-03'), isNull);
+      await world.leases.forceRelease('robot-03', reason: '电机过热，现场处理');
+      expect(world.leases.lease('robot-03'), isNull);
     });
 
     test('转移给自动任务；联调会话持有的设备不能单独转移', () async {
       await world.leases.transfer(
-        'go2-01',
+        'robot-01',
         const LeaseTarget.task('scheduler'),
       );
-      expect(world.leases.lease('go2-01')!.holderKind, LeaseHolderKind.task);
+      expect(world.leases.lease('robot-01')!.holderKind, LeaseHolderKind.task);
       await expectLater(
-        world.leases.transfer('g1-01', const LeaseTarget.user('linyue')),
+        world.leases.transfer('robot-07', const LeaseTarget.user('linyue')),
         throwsA(isA<LeaseException>()),
       );
     });
@@ -59,26 +59,26 @@ void main() {
 
   group('多机联调', () {
     test('加入空闲设备：会话接管控制权；告警 / 充电中的设备不能加入', () async {
-      await world.sessions.setParticipant('s12', 'go2-02', joined: true);
-      expect(world.leases.heldBySession('go2-02', 's12'), isTrue);
-      expect(world.sessions.session('s12')!.deviceIds.last, 'go2-02');
+      await world.sessions.setParticipant('s12', 'robot-02', joined: true);
+      expect(world.leases.heldBySession('robot-02', 's12'), isTrue);
+      expect(world.sessions.session('s12')!.deviceIds.last, 'robot-02');
 
       await expectLater(
-        world.sessions.setParticipant('s12', 'go2-03', joined: true),
+        world.sessions.setParticipant('s12', 'robot-03', joined: true),
         throwsA(isA<FleetException>()),
       );
       await expectLater(
-        world.sessions.setParticipant('s12', 'b2-01', joined: true),
+        world.sessions.setParticipant('s12', 'robot-06', joined: true),
         throwsA(isA<FleetException>()),
       );
     });
 
     test('加入自己持有的设备：个人控制权被会话接管；移出后释放', () async {
-      await world.sessions.setParticipant('s12', 'go2-01', joined: true);
-      expect(world.leases.holds('go2-01'), isFalse);
-      expect(world.leases.heldBySession('go2-01', 's12'), isTrue);
-      await world.sessions.setParticipant('s12', 'go2-01', joined: false);
-      expect(world.leases.lease('go2-01'), isNull);
+      await world.sessions.setParticipant('s12', 'robot-01', joined: true);
+      expect(world.leases.holds('robot-01'), isFalse);
+      expect(world.leases.heldBySession('robot-01', 's12'), isTrue);
+      await world.sessions.setParticipant('s12', 'robot-01', joined: false);
+      expect(world.leases.lease('robot-01'), isNull);
     });
 
     test('同步指令：每台设备一条回执；急停的设备拒绝运动指令，趴下同样被拒绝', () async {
@@ -89,7 +89,7 @@ void main() {
       );
       expect(r.acks.map((a) => a.ok), [true, true]);
 
-      await world.fleet.setEstop('go2-04', active: true);
+      await world.fleet.setEstop('robot-04', active: true);
       r = await world.sessions.send(
         's12',
         const SetModeCommand(MotionMode.stand),
@@ -112,7 +112,7 @@ void main() {
           isA<FleetException>().having(
             (e) => e.deviceIds,
             'deviceIds',
-            containsAll(['go2-03', 'b2-01']),
+            containsAll(['robot-03', 'robot-06']),
           ),
         ),
       );
@@ -122,8 +122,8 @@ void main() {
     test('结束会话：停止并释放所有设备的租约', () async {
       await world.sessions.end('s12');
       expect(world.sessions.session('s12'), isNull);
-      expect(world.leases.lease('g1-01'), isNull);
-      expect(world.leases.lease('go2-04'), isNull);
+      expect(world.leases.lease('robot-07'), isNull);
+      expect(world.leases.lease('robot-04'), isNull);
     });
 
     test('只有发起人和平台管理员可以操作会话', () async {
@@ -147,12 +147,12 @@ void main() {
       expect(user.safety.state.globalEstop, isTrue);
       expect(user.safety.state.estopBy, '陈一');
       for (final id in [
-        'go2-01',
-        'go2-02',
-        'go2-03',
-        'b2-01',
-        'g1-01',
-        'go2-04',
+        'robot-01',
+        'robot-02',
+        'robot-03',
+        'robot-06',
+        'robot-07',
+        'robot-04',
       ]) {
         expect(user.fleet.robot(id)!.estop, isTrue, reason: id);
       }
@@ -164,7 +164,7 @@ void main() {
 
       await world.safety.setGlobalEstop(active: true);
       await world.safety.setGlobalEstop(active: false);
-      expect(world.fleet.robot('go2-01')!.estop, isFalse);
+      expect(world.fleet.robot('robot-01')!.estop, isFalse);
       expect(world.sessions.session('s12')!.paused, isFalse);
     });
 

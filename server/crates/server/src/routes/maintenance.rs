@@ -62,7 +62,7 @@ pub async fn get_release(State(st): State<AppState>, _user: AuthUser) -> AppResu
     ))
 }
 
-/// PUT /firmware/release：`{latest: {"Unitree Go2 EDU": "v1.1.8"}, agent_version, notes: []}`（管理员）
+/// PUT /firmware/release：`{latest: {"Patrol R1": "v1.1.8"}, agent_version, notes: []}`（管理员）
 pub async fn put_release(
     State(st): State<AppState>,
     user: AuthUser,

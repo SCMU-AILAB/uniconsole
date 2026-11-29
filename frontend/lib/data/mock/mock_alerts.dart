@@ -88,7 +88,7 @@ class MockAlertRepository implements AlertRepository {
 
   /// 演示用的新告警（组件预览「模拟告警推送」、调试截图）。
   String raiseDemo() => raise(
-    deviceId: 'go2-03',
+    deviceId: 'robot-03',
     severity: AlertSeverity.critical,
     title: '右后腿电机过热',
     metric: 'RR_calf 电机温度（°C）',

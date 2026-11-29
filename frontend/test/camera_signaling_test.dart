@@ -40,11 +40,16 @@ void main() {
                   ]
                 : {
                     'meta': {
+                      'capabilities': request.uri.path.endsWith('/robot-02')
+                          ? ['telemetry']
+                          : ['telemetry', 'webrtc'],
                       'sensors': {
                         'cameras': [
+                          {'name': '概览'},
+                          {'id': 'mast-rear', 'name': '云台后视'},
                           {
                             'name': 'front',
-                            'detail': 'Go2 前置相机',
+                            'detail': '前置相机',
                             'health': 'warn',
                             'hz': 10,
                           },
@@ -78,7 +83,7 @@ void main() {
   });
 
   test(
-    'authenticated ICE array and real front sensor metadata are preserved',
+    'stream IDs come from camera metadata with a legacy front fallback',
     () async {
       expect(await repo.cameraIceServers(), [
         {
@@ -87,45 +92,57 @@ void main() {
           'credential': 'temporary',
         },
       ]);
-      final status = await repo.watchStatus('go2').first;
-      expect(status.cameras.single.name, 'front');
-      expect(status.cameras.single.detail, 'Go2 前置相机');
-      expect(status.cameras.single.health, SourceHealth.degraded);
-      expect(status.cameras.single.hz, 10);
+      final status = await repo.watchStatus('robot-01').first;
+      expect(status.cameraStreams.keys.toList(), ['mast-rear', 'front']);
+      expect(status.cameraStreams['mast-rear'], '云台后视');
+      expect(status.cameras.last.name, 'front');
+      expect(status.cameras.last.detail, '前置相机');
+      expect(status.cameras.last.health, SourceHealth.degraded);
+      expect(status.cameras.last.hz, 10);
+      expect((await repo.watchStatus('robot-02').first).cameraStreams, isEmpty);
     },
   );
 
   test(
-    'shared socket sends front-only offer and routes matching session signals',
+    'shared socket sends selected stream and routes matching session signals',
     () async {
       final messages = received.stream
           .where((e) => '${e['type']}'.startsWith('webrtc_'))
           .take(3)
           .toList();
-      repo.cameraOffer('go2', 'session', 'recvonly-sdp');
-      repo.cameraIce('go2', 'session', {'candidate': 'local'});
-      repo.cameraClose('go2', 'session');
+      repo.cameraOffer(
+        'robot-01',
+        'session',
+        'recvonly-sdp',
+        streamId: 'mast-rear',
+      );
+      repo.cameraIce('robot-01', 'session', {'candidate': 'local'});
+      repo.cameraClose('robot-01', 'session');
       expect(await messages.timeout(const Duration(seconds: 3)), [
         {
           'type': 'webrtc_offer',
-          'device_id': 'go2',
+          'device_id': 'robot-01',
           'session_id': 'session',
           'sdp': 'recvonly-sdp',
-          'streams': ['front'],
+          'streams': ['mast-rear'],
         },
         {
           'type': 'webrtc_ice',
-          'device_id': 'go2',
+          'device_id': 'robot-01',
           'session_id': 'session',
           'candidate': {'candidate': 'local'},
         },
-        {'type': 'webrtc_close', 'device_id': 'go2', 'session_id': 'session'},
+        {
+          'type': 'webrtc_close',
+          'device_id': 'robot-01',
+          'session_id': 'session',
+        },
       ]);
-      final events = repo.cameraSignals('go2', 'session').take(3).toList();
+      final events = repo.cameraSignals('robot-01', 'session').take(3).toList();
       for (final (device, session) in [
         ('other', 'session'),
-        ('go2', 'old'),
-        ('go2', 'session'),
+        ('robot-01', 'old'),
+        ('robot-01', 'session'),
       ]) {
         for (final type in ['webrtc_answer', 'webrtc_ice', 'webrtc_close']) {
           socket.add(
@@ -141,7 +158,7 @@ void main() {
       final routed = await events.timeout(const Duration(seconds: 3));
       expect(
         routed.every(
-          (e) => e['device_id'] == 'go2' && e['session_id'] == 'session',
+          (e) => e['device_id'] == 'robot-01' && e['session_id'] == 'session',
         ),
         true,
       );
@@ -156,7 +173,7 @@ void main() {
   test(
     'unscoped rejection reaches camera and retains command disconnect safety',
     () async {
-      final error = repo.cameraSignals('go2', 'session').first;
+      final error = repo.cameraSignals('robot-01', 'session').first;
       final disconnected = repo.watchConnection().firstWhere((value) => !value);
       socket.add(
         jsonEncode({
@@ -170,9 +187,12 @@ void main() {
         '视频尚未接入',
       );
       await disconnected.timeout(const Duration(seconds: 3));
-      expect(() => repo.cameraOffer('go2', 'new', 'sdp'), throwsStateError);
+      expect(
+        () => repo.cameraOffer('robot-01', 'new', 'sdp', streamId: 'mast-rear'),
+        throwsStateError,
+      );
       // No signal may be buffered and replayed after reconnect.
-      repo.cameraClose('go2', 'session');
+      repo.cameraClose('robot-01', 'session');
       expect(repo.connected, false);
     },
   );

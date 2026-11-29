@@ -19,7 +19,7 @@ macro_rules! pg_enum {
 }
 
 pg_enum!(Role, "member_role", [Admin, Owner, User, Viewer]);
-pg_enum!(DeviceKind, "device_kind", [Dog, Humanoid]);
+pg_enum!(DeviceKind, "device_kind", [Dog, Humanoid, Wheeled, Other]);
 pg_enum!(
     DeviceStatus,
     "device_status",
@@ -541,7 +541,7 @@ pub struct Zone {
     pub zone_type: ZoneType,
     pub polygon: Value,
     pub rule: String,
-    /// 显示文本，如「全部设备」「Go2 系列」
+    /// 显示文本，如「全部设备」「巡检机器人」
     pub scope: String,
     pub schedule: String,
     pub action: String,

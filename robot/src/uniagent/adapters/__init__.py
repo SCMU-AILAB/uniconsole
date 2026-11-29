@@ -1,26 +1,22 @@
+from importlib.metadata import entry_points
+
 from ..config import Settings
 from .base import AdapterError, RobotBackend, VelocityLimits
 
 
 def create_backend(settings: Settings) -> RobotBackend:
-    if settings.adapter == "mock":
-        from .mock import MockBackend
-
-        return MockBackend()
-    if settings.adapter == "go2agent":
-        from .go2agent import Go2AgentBackend
-
-        return Go2AgentBackend(
-            network_interface=settings.network_interface,
-            domain_id=settings.domain_id,
-            model=settings.model,
-            limits=VelocityLimits(settings.go2_max_forward, settings.go2_max_lateral, settings.go2_max_yaw),
-            simulated=settings.go2agent_simulated,
-            video_enabled=settings.video_enabled,
-            video_fps=settings.video_fps,
-            lidar_enabled=settings.lidar_enabled,
-        )
-    raise ValueError(f"未知后端 {settings.adapter}（可选：mock、go2agent）")
+    adapters = entry_points(group="uniagent.adapters")
+    matches = adapters.select(name=settings.adapter)
+    if not matches:
+        names = "、".join(sorted(adapters.names))
+        raise AdapterError(f"未安装适配器 {settings.adapter!r}（已安装：{names or '无'}）")
+    if len(matches) != 1:
+        raise AdapterError(f"适配器名称重复：{settings.adapter!r}")
+    factory = next(iter(matches)).load()
+    backend = factory(settings)
+    if not isinstance(backend, RobotBackend):
+        raise AdapterError(f"适配器 {settings.adapter!r} 必须返回 RobotBackend")
+    return backend
 
 
 __all__ = ["AdapterError", "RobotBackend", "VelocityLimits", "create_backend"]

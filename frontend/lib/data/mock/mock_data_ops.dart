@@ -27,9 +27,9 @@ abstract final class MockOpsData {
       severity: AlertSeverity.critical,
       state: AlertState.doing,
       title: '左后腿电机过热',
-      deviceId: 'go2-03',
+      deviceId: 'robot-03',
       location: 'C 区仓库',
-      metric: 'RL_calf 电机温度（°C）',
+      metric: 'rear_left_calf 电机温度（°C）',
       createdAt: _t(2, 14, 31),
       assigneeId: 'zhouming',
       recordingId: 'r1',
@@ -53,7 +53,7 @@ abstract final class MockOpsData {
       severity: AlertSeverity.warning,
       state: AlertState.open,
       title: '定位置信度下降',
-      deviceId: 'go2-01',
+      deviceId: 'robot-01',
       location: 'B 区 · 2 号走廊',
       metric: '定位置信度（×100）',
       createdAt: _t(2, 13, 58),
@@ -71,7 +71,7 @@ abstract final class MockOpsData {
       severity: AlertSeverity.warning,
       state: AlertState.open,
       title: '离线超过 24 小时',
-      deviceId: 'go2-05',
+      deviceId: 'robot-05',
       location: '最后位置 · A 区',
       metric: '心跳间隔（分钟）',
       createdAt: _t(1, 18, 20),
@@ -89,7 +89,7 @@ abstract final class MockOpsData {
       severity: AlertSeverity.critical,
       state: AlertState.closed,
       title: '跌倒检测触发',
-      deviceId: 'go2-04',
+      deviceId: 'robot-04',
       location: '展厅 · 台阶',
       metric: '机身俯仰角（°）',
       createdAt: _t(1, 17, 20),
@@ -113,7 +113,7 @@ abstract final class MockOpsData {
       severity: AlertSeverity.info,
       state: AlertState.closed,
       title: '联调指令回执超时',
-      deviceId: 'g1-01',
+      deviceId: 'robot-07',
       location: '联调会话 #11',
       metric: '回执延迟（ms ÷ 10）',
       createdAt: _t(1, 16, 5),
@@ -216,8 +216,8 @@ abstract final class MockOpsData {
     ],
     chargers: const [Offset(14, 82)],
     // Alpha 已完成 B-2-03，正前往 B-2-04。
-    devicePositions: const {'go2-01': Offset(41, 22)},
-    deviceHeadings: const {'go2-01': math.pi / 2},
+    devicePositions: const {'robot-01': Offset(41, 22)},
+    deviceHeadings: const {'robot-01': math.pi / 2},
     updatedAt: today(7, 12),
   );
 
@@ -233,8 +233,11 @@ abstract final class MockOpsData {
       MapArea(Rect.fromLTWH(68, 60, 20, 26), label: '维修间'),
     ],
     chargers: const [Offset(12, 80), Offset(64, 16)],
-    devicePositions: const {'go2-03': Offset(62, 78), 'b2-01': Offset(64, 20)},
-    deviceHeadings: const {'go2-03': math.pi / 2, 'b2-01': 0},
+    devicePositions: const {
+      'robot-03': Offset(62, 78),
+      'robot-06': Offset(64, 20),
+    },
+    deviceHeadings: const {'robot-03': math.pi / 2, 'robot-06': 0},
     updatedAt: today(6, 40),
   );
 
@@ -243,7 +246,7 @@ abstract final class MockOpsData {
       id: 'patrol-b2',
       name: '巡检路线 B-2',
       mapId: 'b-patrol',
-      assignee: const MissionAssignee.device('go2-01'),
+      assignee: const MissionAssignee.device('robot-01'),
       schedule: '每天 09:00、14:00',
       state: MissionState.running,
       completed: 3,
@@ -314,7 +317,10 @@ abstract final class MockOpsData {
       id: 'night-patrol-c1',
       name: '仓库夜巡 C-1',
       mapId: 'c-warehouse',
-      assignee: const MissionAssignee.device('go2-03', backupDeviceId: 'b2-01'),
+      assignee: const MissionAssignee.device(
+        'robot-03',
+        backupDeviceId: 'robot-06',
+      ),
       schedule: '每晚 22:00',
       state: MissionState.scheduled,
       waypoints: const [
@@ -388,7 +394,7 @@ abstract final class MockOpsData {
       id: 'remap-b',
       name: 'B 区地图更新',
       mapId: 'b-patrol',
-      assignee: MissionAssignee.device('go2-02'),
+      assignee: MissionAssignee.device('robot-02'),
       schedule: '每周一 07:00',
       state: MissionState.paused,
       loop: false,
@@ -398,7 +404,7 @@ abstract final class MockOpsData {
   /// 今日排期（设计稿百分比换算成时刻；日历时刻，不随「现在」平移）。
   static List<ScheduleBlock> schedule() => [
     ScheduleBlock(
-      deviceId: 'go2-01',
+      deviceId: 'robot-01',
       start: today(9),
       end: today(10, 41),
       label: '巡检 B-2',
@@ -406,14 +412,14 @@ abstract final class MockOpsData {
       missionId: 'patrol-b2',
     ),
     ScheduleBlock(
-      deviceId: 'go2-01',
+      deviceId: 'robot-01',
       start: today(10, 48),
       end: today(13, 12),
       label: '充电',
       kind: ScheduleKind.charge,
     ),
     ScheduleBlock(
-      deviceId: 'go2-01',
+      deviceId: 'robot-01',
       start: today(14),
       end: today(15, 41),
       label: '巡检 B-2',
@@ -421,7 +427,7 @@ abstract final class MockOpsData {
       missionId: 'patrol-b2',
     ),
     ScheduleBlock(
-      deviceId: 'go2-03',
+      deviceId: 'robot-03',
       start: today(0),
       end: today(1, 55),
       label: '夜巡',
@@ -429,14 +435,14 @@ abstract final class MockOpsData {
       missionId: 'night-patrol-c1',
     ),
     ScheduleBlock(
-      deviceId: 'go2-03',
+      deviceId: 'robot-03',
       start: today(2, 2),
       end: today(8, 2),
       label: '充电',
       kind: ScheduleKind.charge,
     ),
     ScheduleBlock(
-      deviceId: 'go2-03',
+      deviceId: 'robot-03',
       start: today(22),
       end: today(23, 59, 59),
       label: '夜巡',
@@ -444,14 +450,14 @@ abstract final class MockOpsData {
       missionId: 'night-patrol-c1',
     ),
     ScheduleBlock(
-      deviceId: 'b2-01',
+      deviceId: 'robot-06',
       start: today(4, 48),
       end: today(7, 41),
       label: '充电',
       kind: ScheduleKind.charge,
     ),
     ScheduleBlock(
-      deviceId: 'b2-01',
+      deviceId: 'robot-06',
       start: today(22),
       end: today(23, 59, 59),
       label: '替补待命',
@@ -459,7 +465,7 @@ abstract final class MockOpsData {
       missionId: 'night-patrol-c1',
     ),
     ScheduleBlock(
-      deviceId: 'go2-02',
+      deviceId: 'robot-02',
       start: today(7),
       end: today(8, 26),
       label: '建图（暂停）',
@@ -477,7 +483,7 @@ abstract final class MockOpsData {
     Recording(
       id: 'r1',
       name: 'Charlie 过热前后',
-      deviceIds: const ['go2-03'],
+      deviceIds: const ['robot-03'],
       start: today(14, 2),
       end: today(14, 40),
       sizeBytes: (6.2 * _gb).round(),
@@ -513,7 +519,7 @@ abstract final class MockOpsData {
     Recording(
       id: 'r2',
       name: '巡检 B-2 · 上午',
-      deviceIds: const ['go2-01'],
+      deviceIds: const ['robot-01'],
       start: today(9),
       end: today(9, 17, 42),
       sizeBytes: (3.1 * _gb).round(),
@@ -539,7 +545,7 @@ abstract final class MockOpsData {
     Recording(
       id: 'r3',
       name: '联调会话 #12',
-      deviceIds: const ['g1-01', 'go2-04'],
+      deviceIds: const ['robot-07', 'robot-04'],
       start: today(14, 14),
       end: today(14, 32, 10),
       sizeBytes: (9.8 * _gb).round(),
@@ -565,7 +571,7 @@ abstract final class MockOpsData {
     Recording(
       id: 'r4',
       name: '步态调试',
-      deviceIds: const ['go2-02'],
+      deviceIds: const ['robot-02'],
       start: today(11, 20),
       end: today(11, 45, 3),
       sizeBytes: (4.4 * _gb).round(),
@@ -632,47 +638,47 @@ abstract final class MockOpsData {
 
   static const release = FirmwareRelease(
     latest: {
-      'Unitree Go2 EDU': 'v1.1.8',
-      'Unitree B2': 'v1.0.9',
-      'Unitree G1': 'v0.9.4',
-      'Unitree H1': 'v1.2.0',
+      '巡检 Q4': 'v1.1.8',
+      '重载 Q8': 'v1.0.9',
+      '双足 H2': 'v0.9.4',
+      '双足 H4': 'v1.2.0',
     },
     agentVersion: '2.4.0',
     notes: [
       'v1.1.8：低速步态在湿滑地面更稳；修复雷达偶发丢帧',
-      'v0.9.4（G1）：手臂动作库新增「打招呼 v2」',
+      'v0.9.4（双足 H2）：手臂动作库新增「打招呼 v2」',
       'UniConsole Agent 2.4.0：心跳与指令回执合并，降低 30% 流量',
     ],
   );
 
   /// 设计稿的初始状态；其余由设备状态推导。
   static const firmwareStates = {
-    'go2-01': FirmwareState.waitingTask,
-    'go2-02': FirmwareState.available,
-    'go2-03': FirmwareState.failed,
-    'g1-01': FirmwareState.available,
-    'go2-04': FirmwareState.upgrading,
-    'go2-05': FirmwareState.waitingOnline,
+    'robot-01': FirmwareState.waitingTask,
+    'robot-02': FirmwareState.available,
+    'robot-03': FirmwareState.failed,
+    'robot-07': FirmwareState.available,
+    'robot-04': FirmwareState.upgrading,
+    'robot-05': FirmwareState.waitingOnline,
   };
 
   static const battery = [
     BatteryHealth(
-      deviceId: 'go2-02',
+      deviceId: 'robot-02',
       cycles: 205,
       monthly: [98, 97.6, 97.2, 96.8, 96.4, 96],
     ),
     BatteryHealth(
-      deviceId: 'go2-01',
+      deviceId: 'robot-01',
       cycles: 312,
       monthly: [97.5, 96.8, 96.1, 95.4, 94.7, 94],
     ),
     BatteryHealth(
-      deviceId: 'go2-03',
+      deviceId: 'robot-03',
       cycles: 488,
       monthly: [91, 90, 89, 88, 87, 86],
     ),
     BatteryHealth(
-      deviceId: 'b2-01',
+      deviceId: 'robot-06',
       cycles: 620,
       monthly: [88, 86.6, 85.2, 83.8, 82.4, 81],
     ),
@@ -681,41 +687,46 @@ abstract final class MockOpsData {
   // 原稿 14:33:40 的降速日志晚于「现在」，按告警时间线改为 14:31:03；
   // Echo 加入会话 #12 的时间按会话开始时间改为 14:14:02。
   static final logs = [
-    (_t(2, 14, 31, 3), LogSeverity.info, 'go2-03', 'gait.switch(low_speed) ok'),
+    (
+      _t(2, 14, 31, 3),
+      LogSeverity.info,
+      'robot-03',
+      'gait.switch(low_speed) ok',
+    ),
     (
       _t(2, 14, 31, 2),
       LogSeverity.error,
-      'go2-03',
-      'motor[RL_calf] temp 68.2C > 60.0C',
+      'robot-03',
+      'motor[rear_left_calf] temp 68.2C > 60.0C',
     ),
     (
       _t(2, 14, 28, 17),
       LogSeverity.info,
-      'go2-04',
+      'robot-04',
       'ota: writing partition B (62%)',
     ),
     (
       _t(2, 14, 14, 2),
       LogSeverity.info,
-      'g1-01',
+      'robot-07',
       'session #12 joined as leader',
     ),
     (
       _t(2, 13, 58, 12),
       LogSeverity.warn,
-      'go2-01',
+      'robot-01',
       'loc.confidence 0.54 below 0.60',
     ),
     (
       _t(2, 13, 40, 5),
       LogSeverity.warn,
-      'go2-03',
+      'robot-03',
       'ota: sha256 mismatch, rollback',
     ),
     (
       _t(2, 13, 12, 44),
       LogSeverity.info,
-      'b2-01',
+      'robot-06',
       'dock: charging started 23%',
     ),
   ];

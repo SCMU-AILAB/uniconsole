@@ -16,6 +16,7 @@ import math
 import time
 from typing import Any
 
+from ..config import Settings, env, flag
 from ..protocol import Pose, Telemetry
 from .base import AdapterError, CameraFrame, RobotBackend, VelocityLimits
 
@@ -29,6 +30,8 @@ NON_MOTION_SKILLS = frozenset(
     {"stop", "stop_move", "damp", "switch_avoid_mode", "switch_joystick", "auto_recover_set", "free_avoid"}
 )
 
+SKILL_CONTROLS = {"switch_avoid_mode": {"role": "obstacle_avoidance", "interaction": "button"}}
+
 # 服务器 MotionMode → Go2Agent 技能
 MODE_SKILLS = {
     "stand": "stand_up",
@@ -41,8 +44,27 @@ MODE_SKILLS = {
 }
 
 
-class Go2AgentBackend(RobotBackend):
+def create(settings: Settings) -> RobotBackend:
+    defaults = GO2AGENT_DEFAULT_LIMITS
+    return UnitreeAdapter(
+        network_interface=env("UNITREE_NETWORK_INTERFACE", env("NETWORK_INTERFACE")),
+        domain_id=int(env("UNITREE_DOMAIN_ID", env("DOMAIN_ID", 0))),
+        model=settings.model or "Unitree Go2 EDU",
+        limits=VelocityLimits(
+            float(env("UNITREE_MAX_FORWARD", env("GO2_MAX_FORWARD", defaults.forward_m_s))),
+            float(env("UNITREE_MAX_LATERAL", env("GO2_MAX_LATERAL", defaults.lateral_m_s))),
+            float(env("UNITREE_MAX_YAW", env("GO2_MAX_YAW", defaults.yaw_rad_s))),
+        ),
+        simulated=flag("UNITREE_SIMULATED", flag("GO2AGENT_SIMULATED")),
+        video_enabled=settings.video_enabled,
+        video_fps=settings.video_fps,
+        lidar_enabled=settings.lidar_enabled,
+    )
+
+
+class UnitreeAdapter(RobotBackend):
     capabilities = ("move", "mode", "action", "skills", "telemetry")
+    default_estop_mode = "damp"
 
     def __init__(
         self,
@@ -142,7 +164,8 @@ class Go2AgentBackend(RobotBackend):
         return {
             "cameras": [
                 {
-                    "name": "front",
+                    "id": "front",
+                    "name": "前置相机",
                     "detail": "Go2 前置相机",
                     "health": "ok" if healthy else "idle",
                     "hz": self._video_fps,
@@ -190,6 +213,7 @@ class Go2AgentBackend(RobotBackend):
                 "description": s.metadata.description,
                 "tags": list(s.metadata.tags),
                 "motion": s.metadata.name not in NON_MOTION_SKILLS,
+                **({"control": SKILL_CONTROLS[s.metadata.name]} if s.metadata.name in SKILL_CONTROLS else {}),
             }
             for s in self.runtime.registry.list()
         ]

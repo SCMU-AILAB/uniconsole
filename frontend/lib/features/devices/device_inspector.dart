@@ -96,6 +96,7 @@ class DeviceInspector extends ConsumerWidget {
 }
 
 List<(String, String)> deviceInfoRows(Device d) => [
+  ('设备类型', d.kind.label),
   ('序列号', d.sn),
   ('固件版本', d.firmware),
   ('IP 地址', d.ip),

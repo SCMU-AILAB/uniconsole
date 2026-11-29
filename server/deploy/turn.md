@@ -45,4 +45,4 @@ TCP 中继已可用。开放 UDP 规则后应从外网复测，不能只凭服�
 同日 macOS 原生视频测试设置 `iceTransportPolicy=relay`，收到并显示真实 640×360 图像，
 检查选中 ICE candidate pair 的本地候选为 relay；退出页面后狗端 `video_sessions` 恢复为 0。
 
-原生视频与雷达验证命令见 [Go2 实机链路](../../frontend/docs/GO2_LIVE.md)。
+现场验证示例与原生测试命令见 [宇树适配器联调](../../frontend/docs/adapters/unitree.md)。

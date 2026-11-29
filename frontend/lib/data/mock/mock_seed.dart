@@ -14,25 +14,31 @@ abstract final class MockSeed {
 
   // Main.dc.html raw[].events
   static final events = <String, List<(Duration, String, EventTone)>>{
-    'go2-01': [
+    'robot-01': [
       (const Duration(minutes: 2), '到达点位 B-2-03，拍照完成', EventTone.info),
       (const Duration(minutes: 41), 'Kanade 获取控制权', EventTone.neutral),
       (const Duration(minutes: 43), '开始执行巡检路线 B-2', EventTone.success),
     ],
-    'go2-02': [
+    'robot-02': [
       (const Duration(minutes: 12), '林悦 释放控制权', EventTone.neutral),
       (const Duration(hours: 1), 'SLAM 地图同步完成', EventTone.success),
     ],
-    'go2-03': [
-      (const Duration(seconds: 20), '左后腿 RL_calf 电机温度超过阈值', EventTone.warning),
+    'robot-03': [
+      (
+        const Duration(seconds: 20),
+        '左后腿 rear_left_calf 电机温度超过阈值',
+        EventTone.warning,
+      ),
       (const Duration(seconds: 20), '自动切换为低速步态', EventTone.warning),
       (const Duration(hours: 2), '周明 获取控制权', EventTone.neutral),
     ],
-    'b2-01': [(const Duration(minutes: 25), '自动回桩并开始充电', EventTone.success)],
-    'g1-01': [(const Duration(minutes: 18), '加入联调会话 #12（领队）', EventTone.info)],
-    'go2-04': [(const Duration(minutes: 22), '设备上线', EventTone.success)],
-    'h1-01': [(const Duration(hours: 2), '连接断开（心跳超时）', EventTone.neutral)],
-    'go2-05': [
+    'robot-06': [(const Duration(minutes: 25), '自动回桩并开始充电', EventTone.success)],
+    'robot-07': [
+      (const Duration(minutes: 18), '加入联调会话 #12（领队）', EventTone.info),
+    ],
+    'robot-04': [(const Duration(minutes: 22), '设备上线', EventTone.success)],
+    'robot-08': [(const Duration(hours: 2), '连接断开（心跳超时）', EventTone.neutral)],
+    'robot-05': [
       (
         const Duration(days: 1, hours: 20, minutes: 12),
         '手动关机',
@@ -43,13 +49,13 @@ abstract final class MockSeed {
 
   // Control.dc.html J[]：FL FR RL RR × hip thigh calf
   static const jointTemps = <String, List<List<double>>>{
-    'go2-01': [
+    'robot-01': [
       [41, 44, 46],
       [40, 43, 45],
       [42, 47, 52],
       [39, 42, 44],
     ],
-    'go2-03': [
+    'robot-03': [
       [44, 47, 50],
       [43, 46, 49],
       [48, 55, 68],
@@ -69,9 +75,9 @@ abstract final class MockSeed {
 
   // Control.dc.html logs[]
   static final commandLog = <(Duration, String)>[
-    (const Duration(seconds: -8), 'sport.Move(vx=0.62, vy=0, wz=-0.15)'),
-    (const Duration(seconds: -5), 'sport.SwitchGait(walk)'),
-    (const Duration(seconds: 8), 'obstacle_avoid.Enable(true)'),
+    (const Duration(seconds: -8), 'move(vx=0.62, vy=0, wz=-0.15)'),
+    (const Duration(seconds: -5), 'set_mode(walk)'),
+    (const Duration(seconds: 8), 'set_obstacle_avoidance(on=true)'),
     (const Duration(seconds: 20), 'video.Subscribe(front, 720p30)'),
     (const Duration(seconds: 22), 'lease.Acquire(user=Kanade) ✓'),
   ];
@@ -108,38 +114,38 @@ abstract final class MockSeed {
 
   static const topics = [
     SensorSource(
-      name: 'rt/lowstate',
-      detail: 'rt/lowstate',
+      name: '/robot/joint_states',
+      detail: '/robot/joint_states',
       health: SourceHealth.ok,
       hz: 500,
     ),
     SensorSource(
-      name: 'rt/sportmodestate',
-      detail: 'rt/sportmodestate',
+      name: '/robot/motion_state',
+      detail: '/robot/motion_state',
       health: SourceHealth.ok,
       hz: 50,
     ),
     SensorSource(
-      name: 'rt/utlidar/cloud',
-      detail: 'rt/utlidar/cloud',
+      name: '/sensors/lidar/points',
+      detail: '/sensors/lidar/points',
       health: SourceHealth.ok,
       hz: 10,
     ),
     SensorSource(
-      name: 'rt/frontvideostream',
-      detail: 'rt/frontvideostream',
+      name: '/sensors/camera/main',
+      detail: '/sensors/camera/main',
       health: SourceHealth.ok,
       hz: 29.7,
     ),
     SensorSource(
-      name: 'rt/odom',
-      detail: 'rt/odom',
+      name: '/localization/odom',
+      detail: '/localization/odom',
       health: SourceHealth.degraded,
       hz: 42.3,
     ),
   ];
 
-  static const lidar = '4D LiDAR · 360°×90° · 21,600 点/秒 · 10 Hz';
+  static const lidar = '激光雷达 · 360°×90° · 21,600 点/秒 · 10 Hz';
 
   // ---- 第 4 阶段：Fleet.dc.html ----
 

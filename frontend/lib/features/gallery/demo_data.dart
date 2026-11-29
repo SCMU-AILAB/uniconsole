@@ -39,7 +39,7 @@ abstract final class DemoData {
     for (final p in lidar(n, seed)) Offset((p.dx - 0.5) * 8, (0.55 - p.dy) * 8),
   ];
 
-  /// RL_calf 电机温度近 30 分钟（Alerts.dc.html，阈值 60 °C）。
+  /// rear_left_calf 电机温度近 30 分钟（Alerts.dc.html，阈值 60 °C）。
   static final List<double> motorTemp = List.generate(60, (i) {
     final base = 44 + i * 0.25;
     final spike = i > 44 ? (i - 44) * 1.2 : 0;
@@ -62,9 +62,9 @@ abstract final class DemoData {
   );
 
   static const commandLog = [
-    ('14:32:08', 'sport.Move(vx=0.62, vy=0, wz=-0.15)'),
-    ('14:32:05', 'sport.SwitchGait(walk)'),
-    ('14:31:52', 'obstacle_avoid.Enable(true)'),
+    ('14:32:08', 'move(vx=0.62, vy=0, wz=-0.15)'),
+    ('14:32:05', 'set_mode(walk)'),
+    ('14:31:52', 'set_obstacle_avoidance(on=true)'),
     ('14:31:40', 'video.Subscribe(front, 720p30)'),
     ('14:31:38', 'lease.Acquire(user=Kanade) ✓'),
   ];

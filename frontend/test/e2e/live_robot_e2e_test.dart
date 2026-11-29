@@ -17,7 +17,7 @@ void main() {
   final path = Platform.environment['UNICONSOLE_E2E_SESSION_FILE'];
   final id = Platform.environment['UNICONSOLE_E2E_DEVICE'];
   setUpAll(() => HttpOverrides.global = null);
-  test('真实会话 → 前端仓库 → 服务器 → Go2 遥测与停止回执', () async {
+  test('真实会话 → 前端仓库 → 服务器 → 设备遥测与停止回执', () async {
     final store = MemoryTokenStore()
       ..session =
           jsonDecode(await File(path!).readAsString()) as Map<String, dynamic>;

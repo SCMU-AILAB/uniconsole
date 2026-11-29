@@ -70,6 +70,18 @@ fn robot_supports_webrtc(meta: &Value) -> bool {
         .is_some_and(|c| c.iter().any(|v| v == "webrtc"))
 }
 
+fn default_camera_stream(meta: &Value) -> &str {
+    meta["sensors"]["cameras"]
+        .as_array()
+        .and_then(|cameras| {
+            cameras
+                .iter()
+                .filter_map(|camera| camera["id"].as_str())
+                .find(|id| !id.is_empty())
+        })
+        .unwrap_or("front") // 旧代理在相机元数据中未提供 id
+}
+
 impl WebrtcSessions {
     fn owned(&self, conn_id: Uuid, device_id: &str, session_id: &str) -> AppResult<()> {
         match self.sessions.get(session_id) {
@@ -123,7 +135,7 @@ impl WebrtcSessions {
             }
         }
         if streams.is_empty() {
-            streams.push("front".into());
+            streams.push(default_camera_stream(&meta).into());
         }
         let sent = st.hub.send_raw(
             device_id,
@@ -269,5 +281,19 @@ mod tests {
         ));
         assert!(!robot_supports_webrtc(&json!({"capabilities": ["move"]})));
         assert!(!robot_supports_webrtc(&json!({})));
+    }
+
+    #[test]
+    fn default_camera_uses_advertised_id_or_legacy_front() {
+        assert_eq!(
+            default_camera_stream(&json!({"sensors": {"cameras": [
+                {"name": "status only"}, {"id": "mast"}, {"id": "rear"}
+            ]}})),
+            "mast"
+        );
+        assert_eq!(
+            default_camera_stream(&json!({"sensors": {"cameras": [{"name": "front"}]}})),
+            "front"
+        );
     }
 }

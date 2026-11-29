@@ -200,7 +200,7 @@ class _ParticipantRow extends StatelessWidget {
                     ),
                     const SizedBox(height: AppSpacing.half),
                     Text(
-                      '${d.model.replaceFirst('Unitree ', '')} · 电量 ${d.battery ?? '—'}%',
+                      '${d.model} · 电量 ${d.battery ?? '—'}%',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: t.footnote.copyWith(color: c.secondaryLabel),

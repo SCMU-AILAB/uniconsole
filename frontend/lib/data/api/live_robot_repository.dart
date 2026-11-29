@@ -46,28 +46,53 @@ DateTime? jsonTime(Object? value) => DateTime.tryParse('$value')?.toLocal();
 double number(Object? value, [double fallback = 0]) =>
     (value as num?)?.toDouble() ?? fallback;
 
-Device deviceFromJson(Map<String, dynamic> j) => Device(
-  id: j['id'],
-  name: j['name'],
-  code: j['code'],
-  model: j['model'],
-  kind: DeviceKind.values.byName(j['kind']),
-  status: j['online'] == false
-      ? DeviceStatus.offline
-      : DeviceStatus.values.byName(j['status']),
-  battery: (j['battery'] as num?)?.round(),
-  latencyMs: (j['latency_ms'] as num?)?.round(),
-  location: j['location'] ?? '',
-  currentTask: j['current_task'] ?? '',
-  groupId: j['group_id'] ?? '',
-  ownerId: j['owner_id'] ?? '',
-  userId: j['user_id'],
-  sn: j['sn'] ?? '—',
-  firmware: j['firmware'] ?? '—',
-  ip: j['ip'] ?? '—',
-  maxMotorTemp: (j['max_motor_temp'] as num?)?.round(),
-  uptime: j['uptime_secs'] == null ? null : Duration(seconds: j['uptime_secs']),
-);
+Device deviceFromJson(Map<String, dynamic> j) {
+  final meta = j['meta'] as Map?;
+  final capabilities = meta?['capabilities'];
+  final skills = meta?['skills'];
+  final controls = <DeviceSkillControl>[];
+  if (skills is List) {
+    for (final skill in skills.whereType<Map>()) {
+      final name = skill['name'];
+      final control = skill['control'];
+      if (name is String && name.isNotEmpty && control is Map) {
+        final role = control['role'];
+        final interaction = control['interaction'];
+        if (role is String && interaction is String) {
+          controls.add(DeviceSkillControl(name, role, interaction));
+        }
+      }
+    }
+  }
+  return Device(
+    id: j['id'],
+    name: j['name'],
+    code: j['code'],
+    model: j['model'],
+    kind: DeviceKind.values.byName(j['kind']),
+    status: j['online'] == false
+        ? DeviceStatus.offline
+        : DeviceStatus.values.byName(j['status']),
+    battery: (j['battery'] as num?)?.round(),
+    latencyMs: (j['latency_ms'] as num?)?.round(),
+    location: j['location'] ?? '',
+    currentTask: j['current_task'] ?? '',
+    groupId: j['group_id'] ?? '',
+    ownerId: j['owner_id'] ?? '',
+    userId: j['user_id'],
+    sn: j['sn'] ?? '—',
+    firmware: j['firmware'] ?? '—',
+    ip: j['ip'] ?? '—',
+    maxMotorTemp: (j['max_motor_temp'] as num?)?.round(),
+    uptime: j['uptime_secs'] == null
+        ? null
+        : Duration(seconds: j['uptime_secs']),
+    capabilities: capabilities is List
+        ? capabilities.whereType<String>().toSet()
+        : null,
+    skillControls: controls,
+  );
+}
 
 Telemetry telemetryFromJson(Map<String, dynamic> j) {
   final pose = j['pose'] as Map? ?? {};
@@ -178,14 +203,18 @@ class LiveRobotRepository
   }
 
   @override
-  void cameraOffer(String deviceId, String sessionId, String sdp) =>
-      _cameraSend({
-        'type': 'webrtc_offer',
-        'device_id': deviceId,
-        'session_id': sessionId,
-        'sdp': sdp,
-        'streams': ['front'],
-      });
+  void cameraOffer(
+    String deviceId,
+    String sessionId,
+    String sdp, {
+    required String streamId,
+  }) => _cameraSend({
+    'type': 'webrtc_offer',
+    'device_id': deviceId,
+    'session_id': sessionId,
+    'sdp': sdp,
+    'streams': [streamId],
+  });
 
   @override
   void cameraIce(
@@ -581,7 +610,9 @@ class LiveRobotRepository
   @override
   Stream<SensorStatus> watchStatus(String deviceId) => poll(() async {
     final j = jsonMap(await api.get(_device(deviceId)));
-    final sensors = (j['meta'] as Map?)?['sensors'] as Map? ?? {};
+    final meta = j['meta'] as Map? ?? {};
+    final sensors = meta['sensors'] as Map? ?? {};
+    final capabilities = meta['capabilities'] as List?;
     final lidar = _lidarInfo[deviceId];
     List<SensorSource> sources(Object? list) => [
       for (final s in jsonRows(list ?? []))
@@ -601,13 +632,12 @@ class LiveRobotRepository
     return SensorStatus(
       cameras: sources(sensors['cameras']),
       topics: sources(sensors['topics']),
-      lidar: lidar?['source'] == 'pointcloud'
-          ? 'Go2 LiDAR · 实时点云'
-          : lidar?['source'] == 'height_map'
-          ? 'Go2 LiDAR · 高程图障碍投影'
-          : sensors['lidar'] is String
-          ? sensors['lidar']
-          : '尚未接入',
+      supportsWebrtc: capabilities?.contains('webrtc'),
+      lidar: switch (lidar?['source']) {
+        'pointcloud' => '实时点云',
+        'height_map' => '高程图障碍投影',
+        _ => sensors['lidar'] as String? ?? '尚未接入',
+      },
     );
   });
   void dispose() {

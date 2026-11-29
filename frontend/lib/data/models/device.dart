@@ -1,6 +1,25 @@
 import 'package:flutter/foundation.dart';
 
-enum DeviceKind { dog, humanoid }
+enum DeviceKind {
+  dog('四足'),
+  humanoid('人形'),
+  wheeled('轮式'),
+  other('其他');
+
+  const DeviceKind(this.label);
+
+  final String label;
+}
+
+/// A skill advertised for an auxiliary control on the teleoperation page.
+@immutable
+class DeviceSkillControl {
+  const DeviceSkillControl(this.name, this.role, this.interaction);
+
+  final String name;
+  final String role;
+  final String interaction;
+}
 
 enum DeviceStatus {
   online('在线'),
@@ -48,6 +67,8 @@ class Device {
     required this.ip,
     this.maxMotorTemp,
     this.uptime,
+    this.capabilities,
+    this.skillControls = const [],
   });
 
   final String id;
@@ -56,6 +77,16 @@ class Device {
   final String model;
   final DeviceKind kind;
   final DeviceStatus status;
+
+  /// Null when the backend has no capability metadata for this device.
+  final Set<String>? capabilities;
+  final List<DeviceSkillControl> skillControls;
+
+  bool get supportsMove => capabilities?.contains('move') ?? true;
+
+  bool get supportsPostureModes =>
+      (kind == DeviceKind.dog || kind == DeviceKind.humanoid) &&
+      (capabilities?.contains('mode') ?? true);
 
   /// 0–100；离线时为最后一次上报值，未接入电池遥测时为 null。
   final int? battery;
@@ -102,5 +133,7 @@ class Device {
     ip: ip,
     maxMotorTemp: maxMotorTemp,
     uptime: uptime ?? this.uptime,
+    capabilities: capabilities,
+    skillControls: skillControls,
   );
 }

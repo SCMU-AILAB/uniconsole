@@ -57,19 +57,19 @@ void main() {
       await world.members.update(
         'chenyi',
         role: MemberRole.viewer,
-        grantedDeviceIds: ['go2-02'],
+        grantedDeviceIds: ['robot-02'],
         clearExpiry: true,
       );
       final m = world.members.member('chenyi')!;
       expect(m.role, MemberRole.viewer);
-      expect(m.grantedDeviceIds, ['go2-02']);
+      expect(m.grantedDeviceIds, ['robot-02']);
       expect(m.expiresAt, isNull);
       expect((await audit()).first.action, '将 陈一 设为观察者，长期有效，授权设备改为 Bravo');
     });
 
     test('其他页面的操作写入审计日志（同一数据源）', () async {
       await world.alerts.acknowledge('a2');
-      await world.leases.approve('go2-01', 'r1');
+      await world.leases.approve('robot-01', 'r1');
       final log = await audit();
       expect(log[0].action, '批准了 林悦 对 Alpha 的控制权申请');
       expect(log[0].kind, AuditKind.control);
@@ -104,20 +104,20 @@ void main() {
       await world.agent.send('所有设备回桩充电');
       final p = world.agent.conversation.activePlan!;
       await world.agent.runPlan(p.id);
-      expect(world.devices.device('go2-02')!.status, DeviceStatus.busy);
+      expect(world.devices.device('robot-02')!.status, DeviceStatus.busy);
       for (var i = 0; i < 20; i++) {
         world.agent.tick();
       }
       final done = world.agent.conversation.messages.last.plan!;
       expect(done.state, PlanState.done);
-      final bravo = world.devices.device('go2-02')!;
+      final bravo = world.devices.device('robot-02')!;
       expect(bravo.status, DeviceStatus.charging);
       expect(bravo.location, '充电桩 #1');
       expect(
         world.sessions.session('s12')!.deviceIds,
-        isNot(contains('g1-01')),
+        isNot(contains('robot-07')),
       );
-      expect(world.devices.device('go2-03')!.location, '维修间');
+      expect(world.devices.device('robot-03')!.location, '维修间');
     });
 
     test('中止计划：停止设备并恢复原状态，写入审计', () async {
@@ -129,7 +129,7 @@ void main() {
           .whereType<AgentPlan>()
           .first;
       expect(p.state, PlanState.aborted);
-      expect(world.devices.device('go2-02')!.status, DeviceStatus.online);
+      expect(world.devices.device('robot-02')!.status, DeviceStatus.online);
       expect((await audit()).first.action, contains('中止智能体计划'));
     });
 
@@ -167,7 +167,7 @@ void main() {
       ]);
       await world.intercom.setTarget('hall');
       expect(await world.intercom.broadcast('请让一下，谢谢'), 2);
-      final events = await world.devices.watchEvents('go2-04').first;
+      final events = await world.devices.watchEvents('robot-04').first;
       expect(events.first.text, 'Kanade 播报：「请让一下，谢谢」');
     });
 

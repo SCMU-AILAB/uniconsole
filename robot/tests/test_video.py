@@ -42,16 +42,24 @@ class CameraBackend(MockBackend):
         self.image = jpeg()
         self.seq = 0
         self.stale = False
+        self.read_streams = set()
 
-    def camera_frame(self, stream="front"):
+    def sensors(self):
+        return {"cameras": [{"id": "mast", "name": "Mast"}, {"id": "aux", "name": "Auxiliary"}]}
+
+    def camera_frame(self, stream):
+        assert stream in self.camera_stream_ids()
+        self.read_streams.add(stream)
         self.seq += 1
         return CameraFrame(self.seq, time.monotonic() - (30 if self.stale else 0), self.image)
 
 
-def test_webrtc_front_frames_and_close():
+@pytest.mark.parametrize(("requested", "expected"), [([], "mast"), (["aux"], "aux")])
+def test_webrtc_advertised_camera_frames_and_close(requested, expected):
     async def scenario():
         messages = asyncio.Queue()
-        manager = VideoSessions(CameraBackend(), Settings(video_width=160), messages.put)
+        backend = CameraBackend()
+        manager = VideoSessions(backend, Settings(video_width=160), messages.put)
         viewer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         viewer.addTransceiver("video", direction="recvonly")
         track_ready = asyncio.Future()
@@ -63,7 +71,9 @@ def test_webrtc_front_frames_and_close():
         try:
             await viewer.setLocalDescription(await viewer.createOffer())
             await manager.offer(
-                WebrtcOffer(type="webrtc_offer", session_id="test", sdp=viewer.localDescription.sdp)
+                WebrtcOffer(
+                    type="webrtc_offer", session_id="test", sdp=viewer.localDescription.sdp, streams=requested
+                )
             )
             answer = await asyncio.wait_for(messages.get(), 5)
             assert answer.type == "webrtc_answer"
@@ -73,9 +83,10 @@ def test_webrtc_front_frames_and_close():
             assert all((f.width, f.height) == (160, 90) for f in frames)
             assert frames[0].pts < frames[1].pts < frames[2].pts
             assert len(manager.sessions) == 1
-            source = manager._source
+            assert backend.read_streams == {expected}
+            source, _ = manager._sources[expected]
             await manager.close_all()
-            assert not manager.sessions and manager._source is None
+            assert not manager.sessions and not manager._sources
             assert source.readyState == "ended"
         finally:
             await manager.close_all()
@@ -88,7 +99,7 @@ def test_camera_stale_frame_is_never_returned():
     async def scenario():
         backend = CameraBackend()
         backend.stale = True
-        track = CameraTrack(backend, Settings(), lambda: None)
+        track = CameraTrack(backend, Settings(), "mast", lambda: None)
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(track.recv(), 0.08)
         track.stop()
@@ -103,7 +114,7 @@ def test_corrupt_frames_end_stream_instead_of_freezing_forever(monkeypatch):
         backend = CameraBackend()
         backend.image = b"not jpeg"
         failed = asyncio.Event()
-        track = CameraTrack(backend, Settings(), failed.set)
+        track = CameraTrack(backend, Settings(), "mast", failed.set)
         monkeypatch.setattr(track, "FRAME_TIMEOUT_SECONDS", 0.05)
         with pytest.raises(MediaStreamError):
             await asyncio.wait_for(track.recv(), 1)
@@ -119,7 +130,7 @@ def test_unsupported_stream_rejected_and_bad_sdp_cleans_up():
         await manager.offer(
             WebrtcOffer(type="webrtc_offer", session_id="bad", sdp="invalid", streams=["rear"])
         )
-        assert (await messages.get()).reason == "设备仅支持前置相机 front"
+        assert (await messages.get()).reason == "请从设备公布的相机中选择一路视频"
         assert not manager.sessions
         await manager.offer(WebrtcOffer(type="webrtc_offer", session_id="bad", sdp="invalid"))
         assert (await asyncio.wait_for(messages.get(), 2)).type == "webrtc_close"
