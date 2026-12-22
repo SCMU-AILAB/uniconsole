@@ -24,23 +24,11 @@ use crate::{
     services::{
         access, audit,
         control::{self, Actor},
-        events, recordings,
+        events,
+        fleet::{changed, end_session, load, session_label, stop_devices},
     },
     state::AppState,
 };
-
-fn changed(st: &AppState, id: Uuid) {
-    st.hub
-        .publish(ServerEvent::changed("fleet_sessions", Some(id)));
-}
-
-async fn load(st: &AppState, id: Uuid) -> AppResult<FleetSession> {
-    sqlx::query_as("SELECT * FROM fleet_sessions WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&st.db)
-        .await?
-        .ok_or_else(|| AppError::not_found("联调会话不存在"))
-}
 
 fn ensure_owner(user: &AuthUser, s: &FleetSession) -> AppResult<()> {
     if s.owner_id != user.id && user.role != Role::Admin {
@@ -68,10 +56,6 @@ async fn labels(st: &AppState, ids: &[String]) -> String {
     names.join("、")
 }
 
-fn session_label(s: &FleetSession) -> String {
-    format!("联调会话 #{}「{}」", s.number, s.name)
-}
-
 #[derive(Deserialize)]
 pub struct ListQuery {
     pub active: Option<bool>,
@@ -82,13 +66,16 @@ pub async fn list(
     user: AuthUser,
     Query(q): Query<ListQuery>,
 ) -> AppResult<Json<Vec<FleetSession>>> {
-    user.require(Perm::ViewDevice)?;
+    let visible = access::visible_devices(&st.db, &user).await?;
     Ok(Json(
         sqlx::query_as(
             "SELECT * FROM fleet_sessions WHERE ($1::bool IS NULL OR active = $1)
+               AND ($2::text[] IS NULL OR device_ids && $2 OR owner_id = $3)
              ORDER BY active DESC, updated_at DESC",
         )
         .bind(q.active)
+        .bind(visible)
+        .bind(user.id)
         .fetch_all(&st.db)
         .await?,
     ))
@@ -99,8 +86,13 @@ pub async fn get(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<FleetSession>> {
-    user.require(Perm::ViewDevice)?;
-    Ok(Json(load(&st, id).await?))
+    let s = load(&st, id).await?;
+    let visible = access::visible_devices(&st.db, &user).await?;
+    if s.owner_id != user.id && visible.is_some_and(|v| !s.device_ids.iter().any(|d| v.contains(d)))
+    {
+        return Err(AppError::not_found("联调会话不存在"));
+    }
+    Ok(Json(s))
 }
 
 #[derive(Deserialize, Default)]
@@ -184,12 +176,17 @@ async fn start_session(st: &AppState, user: &AuthUser, s: &FleetSession) -> AppR
     if s.device_ids.is_empty() {
         return Err(AppError::bad_request("请先选择参与设备"));
     }
-    if st.safety.is_global_estop() {
+    if st.estop.is_global() {
         return Err(AppError::EstopActive);
     }
     check_devices(st, user, &s.device_ids).await?;
     st.leases
-        .acquire_for_session(s.id, &format!("联调会话 #{}", s.number), &s.device_ids)
+        .acquire_for_session(
+            s.id,
+            s.owner_id,
+            &format!("联调会话 #{}", s.number),
+            &s.device_ids,
+        )
         .await?;
     sqlx::query(
         "UPDATE fleet_sessions SET active = TRUE, paused = FALSE, started_at = now(), updated_at = now()
@@ -230,49 +227,6 @@ pub async fn start(
     }
     start_session(&st, &user, &s).await?;
     Ok(Json(load(&st, id).await?))
-}
-
-async fn stop_devices(st: &AppState, ids: &[String]) {
-    for d in ids {
-        let _ = control::execute(st, Actor::System("联调结束"), d, Command::Stop, false).await;
-    }
-}
-
-async fn end_session(st: &AppState, s: &FleetSession, by: &str) -> AppResult<()> {
-    st.fleet_player.stop(s.id);
-    stop_devices(st, &s.device_ids).await;
-    if let Some(start) = s.started_at
-        && !s.device_ids.is_empty()
-    {
-        let _ = recordings::auto_record(
-            st,
-            &session_label(s),
-            &s.device_ids,
-            start,
-            Utc::now(),
-            "fleet",
-            &s.id.to_string(),
-        )
-        .await;
-    }
-    st.leases.release_session(s.id, None).await?;
-    sqlx::query(
-        "UPDATE fleet_sessions SET active = FALSE, paused = FALSE, updated_at = now() WHERE id = $1",
-    )
-    .bind(s.id)
-    .execute(&st.db)
-    .await?;
-    for d in &s.device_ids {
-        events::record(
-            st,
-            d,
-            format!("{}结束（{by}）", session_label(s)),
-            "neutral",
-        )
-        .await;
-    }
-    changed(st, s.id);
-    Ok(())
 }
 
 pub async fn stop(
@@ -324,7 +278,12 @@ pub async fn update(
                 .collect();
             if !added.is_empty() {
                 st.leases
-                    .acquire_for_session(s.id, &format!("联调会话 #{}", s.number), &added)
+                    .acquire_for_session(
+                        s.id,
+                        s.owner_id,
+                        &format!("联调会话 #{}", s.number),
+                        &added,
+                    )
                     .await?;
                 for d in &added {
                     events::record(&st, d, format!("加入{}", session_label(&s)), "info").await;
@@ -357,7 +316,7 @@ pub async fn update(
             }
         }
     }
-    if req.paused == Some(false) && st.safety.is_global_estop() {
+    if req.paused == Some(false) && st.estop.is_global() {
         return Err(AppError::EstopActive);
     }
     if req.paused == Some(true) {
@@ -465,6 +424,9 @@ pub async fn command(
     ensure_owner(&user, &s)?;
     if !s.active {
         return Err(AppError::conflict("会话未开始"));
+    }
+    if matches!(req.command, Command::Estop { .. } | Command::ReleaseEstop) {
+        return Err(AppError::bad_request("急停与解除请使用急停接口"));
     }
     if s.paused && req.command.is_motion() {
         return Err(AppError::conflict("会话因急停已暂停，请先恢复会话"));

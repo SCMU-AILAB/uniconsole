@@ -183,9 +183,15 @@ pub fn compile(
     Ok(steps)
 }
 
+/// 一次播放。条目保留到设备停车、结果写库之后才移除，所以不会出现两次播放重叠
+struct Playing {
+    cancel: watch::Sender<bool>,
+    devices: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct TimelinePlayer {
-    running: DashMap<Uuid, watch::Sender<bool>>,
+    running: DashMap<Uuid, Playing>,
 }
 
 impl TimelinePlayer {
@@ -195,15 +201,23 @@ impl TimelinePlayer {
 
     /// 中止播放（设备停车与收尾由播放任务完成）
     pub fn stop(&self, session: Uuid) {
-        if let Some((_, tx)) = self.running.remove(&session) {
-            let _ = tx.send(true);
+        if let Some(p) = self.running.get(&session) {
+            p.cancel.send_replace(true);
+        }
+    }
+
+    /// 某台设备被停止或急停：它参与的播放整体中止，其他设备不会按原计划继续
+    pub fn interrupt_device(&self, device_id: &str) {
+        for p in self.running.iter() {
+            if p.devices.iter().any(|d| d == device_id) {
+                p.cancel.send_replace(true);
+            }
         }
     }
 
     pub fn stop_all(&self) {
-        let ids: Vec<Uuid> = self.running.iter().map(|e| *e.key()).collect();
-        for id in ids {
-            self.stop(id);
+        for p in self.running.iter() {
+            p.cancel.send_replace(true);
         }
     }
 
@@ -218,7 +232,7 @@ impl TimelinePlayer {
         if !s.active {
             return Err(AppError::conflict("会话未开始"));
         }
-        if s.paused || st.safety.is_global_estop() {
+        if s.paused || s.device_ids.iter().any(|d| st.estop.is_active(d)) {
             return Err(AppError::EstopActive);
         }
         let rows: Vec<(String, Value)> = sqlx::query_as(
@@ -242,25 +256,34 @@ impl TimelinePlayer {
         match self.running.entry(s.id) {
             dashmap::Entry::Occupied(_) => return Err(AppError::conflict("时间轴已在播放")),
             dashmap::Entry::Vacant(v) => {
-                v.insert(tx);
+                v.insert(Playing {
+                    cancel: tx,
+                    devices: s.device_ids.clone(),
+                });
             }
         }
         let started = Utc::now() - chrono::Duration::milliseconds(from_ms as i64);
-        sqlx::query(
+        let saved = sqlx::query(
             "UPDATE fleet_sessions SET playback_started_at = $2, updated_at = now() WHERE id = $1",
         )
         .bind(s.id)
         .bind(started)
         .execute(&st.db)
-        .await?;
+        .await;
+        if let Err(e) = saved {
+            self.running.remove(&s.id);
+            return Err(e.into());
+        }
         st.hub
             .publish(ServerEvent::changed("fleet_sessions", Some(s.id)));
 
         let (st, user, session, devices) = (st.clone(), user.clone(), s.id, s.device_ids.clone());
         tokio::spawn(async move {
             let results = run(&st, &user, &steps, from_ms, rx).await;
-            st.fleet_player.running.remove(&session);
             finish(&st, session, &devices, results).await;
+            st.fleet_player.running.remove(&session);
+            st.hub
+                .publish(ServerEvent::changed("fleet_sessions", Some(session)));
         });
         Ok(())
     }
@@ -336,8 +359,8 @@ async fn run_step(st: &AppState, user: &AuthUser, s: &Step, t0: Instant) -> Step
                     break;
                 }
             }
-            let _ =
-                control::execute(st, Actor::User(user), &s.device_id, Command::Stop, false).await;
+            let end = Actor::Program("时间轴");
+            let _ = control::execute(st, end, &s.device_id, Command::Stop, false).await;
             err
         }
     };
@@ -351,7 +374,7 @@ async fn finish(st: &AppState, session: Uuid, devices: &[String], results: Vec<S
     if results.iter().any(|(_, r)| r.is_some()) {
         for d in devices {
             let _ =
-                control::execute(st, Actor::System("时间轴中止"), d, Command::Stop, false).await;
+                control::execute(st, Actor::Program("时间轴中止"), d, Command::Stop, false).await;
         }
     }
     let mut first_err: HashMap<&str, &(String, String)> = HashMap::new();
@@ -387,8 +410,6 @@ async fn finish(st: &AppState, session: Uuid, devices: &[String], results: Vec<S
     .bind(receipt)
     .execute(&st.db)
     .await;
-    st.hub
-        .publish(ServerEvent::changed("fleet_sessions", Some(session)));
 }
 
 #[cfg(test)]

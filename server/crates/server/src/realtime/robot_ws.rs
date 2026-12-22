@@ -2,6 +2,9 @@
 //!
 //! 认证头：`Authorization: Bearer <device_token>`、`X-Device-Id: <device_id>`。
 //! 机器人主动外连（适配 NAT / 4G 场景），服务器经同一条连接下发指令。
+//!
+//! 每条连接三个任务：读（只改内存，不等数据库）、写（见 `hub::RobotOutbox`）、
+//! 后台（写库与告警，按到达顺序处理）。数据库变慢时，回执、急停和心跳判断不受影响。
 
 use std::time::{Duration, Instant};
 
@@ -15,15 +18,17 @@ use axum::{
 };
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
+use tokio::sync::{mpsc, watch};
 
 use super::{Ack, TelemetrySample};
 use crate::{
     auth::hash_device_token,
     error::{AppError, AppResult},
     models::DeviceStatus,
-    protocol::{PROTOCOL_VERSION, RobotToServer, ServerEvent, ServerToRobot},
-    services::{audit, events},
+    protocol::{PROTOCOL_VERSION, RobotToServer, ServerEvent, ServerToRobot, Telemetry},
+    services::{alerting, audit, estop::EstopService, events},
     state::AppState,
+    util::constant_time_eq,
 };
 
 pub async fn robot_ws(
@@ -47,7 +52,8 @@ pub async fn robot_ws(
         .fetch_optional(&st.db)
         .await?;
     match stored {
-        Some((hash,)) if hash == hash_device_token(token) => {}
+        Some((hash,)) if constant_time_eq(hash.as_bytes(), hash_device_token(token).as_bytes()) => {
+        }
         _ => {
             tracing::warn!(device = %device_id, "机器人认证失败");
             return Err(AppError::Unauthorized);
@@ -61,54 +67,110 @@ fn encode(msg: &ServerToRobot) -> Message {
     Message::Text(serde_json::to_string(msg).expect("serialize").into())
 }
 
+/// 需要写库的工作，由后台任务按顺序处理
+enum Job {
+    Online,
+    Message(Box<RobotToServer>),
+}
+
+const JOB_QUEUE: usize = 256;
+/// 单条下行消息写不出去的上限：超过说明链路已经堵死，断开让机器人重连
+const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+
+type LatestTelemetry = Option<(Telemetry, Option<u32>)>;
+
+async fn worker(
+    st: AppState,
+    device_id: String,
+    mut jobs: mpsc::Receiver<Job>,
+    mut telemetry: watch::Receiver<LatestTelemetry>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            job = jobs.recv() => match job {
+                None => break,
+                Some(Job::Online) => set_online(&st, &device_id, true).await,
+                Some(Job::Message(m)) => store_message(&st, &device_id, *m).await,
+            },
+            Ok(()) = telemetry.changed() => {
+                // 只评估最新一帧：处理不过来时跳过中间帧
+                let latest = telemetry.borrow_and_update().clone();
+                if let Some((t, latency)) = latest {
+                    st.alerts.evaluate(&st, &device_id, &t, latency).await;
+                }
+            }
+        }
+    }
+}
+
 async fn handle(st: AppState, device_id: String, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
-    let (conn_id, mut rx) = st.hub.register_robot(&device_id);
+    let super::hub::Registered {
+        conn_id,
+        mut outbox,
+        kick,
+    } = st.hub.register_robot(&device_id);
     let policies = st.safety.policies();
-    let global_estop = st.safety.is_global_estop();
     tracing::info!(device = %device_id, %conn_id, "机器人上线");
 
     let welcome = ServerToRobot::Welcome {
         protocol: PROTOCOL_VERSION,
         server_time: Utc::now(),
-        estop: global_estop || st.hub.is_device_estopped(&device_id),
+        estop: st.estop.is_active(&device_id),
         telemetry_hz: st.cfg.telemetry_hz,
         max_speed_mps: policies.speed_limit,
         max_yaw_rate: policies.max_yaw_rate,
         lost_link_action: policies.lost_link_action.clone(),
         heartbeat_timeout_ms: policies.heartbeat_timeout_ms,
     };
-    if sink.send(encode(&welcome)).await.is_err() {
+    let welcomed = tokio::time::timeout(SEND_TIMEOUT, sink.send(encode(&welcome))).await;
+    if !matches!(welcomed, Ok(Ok(()))) {
         st.hub.unregister_robot(&device_id, conn_id);
         return;
     }
 
-    set_online(&st, &device_id, true).await;
+    let (jobs, jobs_rx) = mpsc::channel(JOB_QUEUE);
+    let (telemetry_tx, telemetry_rx) = watch::channel(None);
+    let worker = tokio::spawn(worker(st.clone(), device_id.clone(), jobs_rx, telemetry_rx));
+    let _ = jobs.try_send(Job::Online);
     st.geofence.push_to_robot(&st, &device_id);
 
-    // 写任务：下行指令 + 每秒一次应用层 ping（用于测量延迟）
+    // 写任务：下行指令 + 应用层 ping。机器人靠下行消息判断断联，ping 间隔取心跳超时的三分之一
+    let ping_every = Duration::from_millis((policies.heartbeat_timeout_ms / 3).clamp(200, 1000));
     let mut writer = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(Duration::from_secs(1));
+        let mut ping = tokio::time::interval(ping_every);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let msg = tokio::select! {
-                m = rx.recv() => match m { Some(m) => m, None => break }, // 被新连接替换
+                biased;
+                m = outbox.next() => match m { Some(m) => m, None => break }, // 被新连接替换
                 _ = ping.tick() => ServerToRobot::Ping { nonce: Utc::now().timestamp_millis() as u64 },
             };
-            if sink.send(encode(&msg)).await.is_err() {
+            let sent = tokio::time::timeout(SEND_TIMEOUT, sink.send(encode(&msg))).await;
+            if !matches!(sent, Ok(Ok(()))) {
                 break;
             }
         }
-        let _ = sink.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
     });
 
     let timeout = Duration::from_millis(policies.heartbeat_timeout_ms.max(st.cfg.robot_timeout_ms));
-    let persist_every = Duration::from_millis(st.cfg.telemetry_persist_ms);
-    let mut last_persist = Instant::now() - persist_every;
+    let mut conn = Conn {
+        id: conn_id,
+        jobs,
+        telemetry: telemetry_tx,
+        last_persist: None,
+    };
 
     loop {
         let frame = tokio::select! {
             f = tokio::time::timeout(timeout, stream.next()) => f,
             _ = &mut writer => break,
+            _ = kick.notified() => {
+                tracing::info!(device = %device_id, "连接被替换或令牌已失效，断开");
+                break;
+            }
         };
         let text = match frame {
             Err(_) => {
@@ -129,32 +191,123 @@ async fn handle(st: AppState, device_id: String, socket: WebSocket) {
         let msg = match serde_json::from_str::<RobotToServer>(text.as_str()) {
             Ok(m) => m,
             Err(e) => {
-                tracing::debug!(device = %device_id, error = %e, "无法解析机器人消息");
+                tracing::warn!(device = %device_id, error = %e, "无法解析机器人消息");
                 continue;
             }
         };
-        on_message(&st, &device_id, msg, &mut last_persist, persist_every).await;
+        on_message(&st, &device_id, msg, &mut conn);
     }
 
     writer.abort();
+    drop(conn); // 关闭队列，后台任务处理完剩余工作后退出
     if st.hub.unregister_robot(&device_id, conn_id) {
         st.webrtc.robot_gone(&st, &device_id);
         st.geofence.forget(&device_id);
         tracing::info!(device = %device_id, "机器人离线");
-        set_online(&st, &device_id, false).await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), worker).await;
+        // 收尾期间可能已经重连
+        if !st.hub.is_online(&device_id) {
+            set_online(&st, &device_id, false).await;
+        }
     }
 }
 
-async fn on_message(
-    st: &AppState,
-    device_id: &str,
-    msg: RobotToServer,
-    last_persist: &mut Instant,
-    persist_every: Duration,
-) {
+struct Conn {
+    id: uuid::Uuid,
+    jobs: mpsc::Sender<Job>,
+    telemetry: watch::Sender<LatestTelemetry>,
+    last_persist: Option<Instant>,
+}
+
+impl Conn {
+    fn defer(&self, device_id: &str, msg: RobotToServer) {
+        if self.jobs.try_send(Job::Message(Box::new(msg))).is_err() {
+            tracing::error!(device = %device_id, "写库积压，丢弃一条机器人消息");
+        }
+    }
+}
+
+/// 处理一条机器人消息。这里只改内存和转发，不等待任何 IO
+fn on_message(st: &AppState, device_id: &str, msg: RobotToServer, conn: &mut Conn) {
     match msg {
+        RobotToServer::Telemetry(t) => {
+            let latency = st.hub.live(device_id).latency_ms;
+            st.hub.set_telemetry(device_id, t.clone());
+            st.geofence.on_telemetry(st, device_id, &t);
+            conn.telemetry.send_replace(Some((t.clone(), latency)));
+            let every = Duration::from_millis(st.cfg.telemetry_persist_ms);
+            if conn.last_persist.is_none_or(|at| at.elapsed() >= every) {
+                conn.last_persist = Some(Instant::now());
+                let _ = st.telemetry_tx.try_send(TelemetrySample {
+                    device_id: device_id.to_owned(),
+                    latency_ms: latency,
+                    data: t.clone(),
+                });
+            }
+            st.hub.publish(ServerEvent::Telemetry {
+                device_id: device_id.to_owned(),
+                latency_ms: latency,
+                data: t,
+            });
+        }
+        RobotToServer::Ack { cmd_id, ok, error } => {
+            st.hub.resolve_ack(
+                conn.id,
+                cmd_id,
+                Ack {
+                    ok,
+                    error: error.clone(),
+                },
+            );
+            st.hub.publish(ServerEvent::CommandAck {
+                device_id: device_id.to_owned(),
+                cmd_id,
+                ok,
+                error,
+            });
+        }
+        RobotToServer::Pong { nonce } => {
+            let rtt = (Utc::now().timestamp_millis() as u64).saturating_sub(nonce);
+            st.hub
+                .set_latency(device_id, rtt.min(u32::MAX as u64) as u32);
+        }
+        msg @ (RobotToServer::WebrtcAnswer { .. }
+        | RobotToServer::WebrtcIce { .. }
+        | RobotToServer::WebrtcClose { .. }) => st.webrtc.from_robot(st, device_id, msg),
+        RobotToServer::Event { ref code, .. } => {
+            // 急停状态先在内存里生效，写库和告警放后台
+            match code.as_str() {
+                "estop" => EstopService::adopt(st, device_id, "设备", None),
+                "estop_released" => EstopService::on_local_release(st, device_id),
+                _ => {}
+            }
+            if code == "estop" || code == "fall" {
+                st.missions
+                    .interrupt_device(device_id, "设备触发急停或跌倒");
+                st.fleet_player.interrupt_device(device_id);
+            }
+            conn.defer(device_id, msg);
+        }
         RobotToServer::Hello {
             protocol,
+            estop,
+            ref estop_source,
+            ..
+        } => {
+            if protocol != PROTOCOL_VERSION {
+                tracing::warn!(device = %device_id, protocol, "机器人协议版本不一致");
+            }
+            EstopService::on_hello(st, device_id, estop, estop_source.as_deref());
+            conn.defer(device_id, msg);
+        }
+        msg @ RobotToServer::State { .. } => conn.defer(device_id, msg),
+    }
+}
+
+/// 后台任务：需要写库的消息
+async fn store_message(st: &AppState, device_id: &str, msg: RobotToServer) {
+    match msg {
+        RobotToServer::Hello {
             model,
             firmware,
             sn,
@@ -162,10 +315,8 @@ async fn on_message(
             capabilities,
             skills,
             sensors,
+            ..
         } => {
-            if protocol != PROTOCOL_VERSION {
-                tracing::warn!(device = %device_id, protocol, "机器人协议版本不一致");
-            }
             tracing::info!(device = %device_id, ?model, ?firmware, ?capabilities, "hello");
             let res = sqlx::query(
                 "UPDATE devices SET firmware = COALESCE($2, firmware), sn = COALESCE($3, sn),
@@ -187,34 +338,23 @@ async fn on_message(
             if let Err(e) = res {
                 tracing::warn!(error = %e, "更新设备信息失败");
             }
-        }
-        RobotToServer::Telemetry(t) => {
-            let latency = st.hub.live(device_id).latency_ms;
-            st.hub.set_telemetry(device_id, t.clone());
-            st.alerts.evaluate(st, device_id, &t, latency).await;
-            st.geofence.on_telemetry(st, device_id, &t).await;
-            if last_persist.elapsed() >= persist_every {
-                *last_persist = Instant::now();
-                let _ = st.telemetry_tx.try_send(TelemetrySample {
-                    device_id: device_id.to_owned(),
-                    latency_ms: latency,
-                    data: t.clone(),
-                });
-            }
-            st.hub.publish(ServerEvent::Telemetry {
-                device_id: device_id.to_owned(),
-                latency_ms: latency,
-                data: t,
-            });
+            st.hub
+                .publish(ServerEvent::changed("devices", Some(device_id)));
         }
         RobotToServer::State {
             status,
             location,
             task,
         } => {
-            let res = sqlx::query(
-                "UPDATE devices SET status = COALESCE($2, status), location = COALESCE($3, location),
-                 current_task = COALESCE($4, current_task), last_seen_at = now(), updated_at = now()
+            // 有未处理告警时保持「告警」，机器人例行上报的状态不能把它盖掉
+            let res = sqlx::query_scalar(
+                "UPDATE devices d SET
+                    status = CASE WHEN EXISTS (
+                                 SELECT 1 FROM alerts a WHERE a.device_id = d.id
+                                   AND a.state <> 'closed' AND a.severity <> 'info')
+                             THEN 'alert'::device_status ELSE COALESCE($2, status) END,
+                    location = COALESCE($3, location),
+                    current_task = COALESCE($4, current_task), last_seen_at = now(), updated_at = now()
                  WHERE id = $1 RETURNING status",
             )
             .bind(device_id)
@@ -224,34 +364,15 @@ async fn on_message(
             .fetch_one(&st.db)
             .await;
             match res {
-                Ok(row) => {
-                    use sqlx::Row;
-                    let status: DeviceStatus = row.get(0);
-                    st.hub.publish(ServerEvent::DeviceStatus {
-                        device_id: device_id.to_owned(),
-                        status,
-                        online: true,
-                        location,
-                        task,
-                    });
-                }
+                Ok(status) => st.hub.publish(ServerEvent::DeviceStatus {
+                    device_id: device_id.to_owned(),
+                    status,
+                    online: true,
+                    location,
+                    task,
+                }),
                 Err(e) => tracing::warn!(error = %e, "更新设备状态失败"),
             }
-        }
-        RobotToServer::Ack { cmd_id, ok, error } => {
-            st.hub.resolve_ack(
-                cmd_id,
-                Ack {
-                    ok,
-                    error: error.clone(),
-                },
-            );
-            st.hub.publish(ServerEvent::CommandAck {
-                device_id: device_id.to_owned(),
-                cmd_id,
-                ok,
-                error,
-            });
         }
         RobotToServer::Event {
             level,
@@ -284,15 +405,6 @@ async fn on_message(
             .bind(format!("[{code}] {message}"))
             .execute(&st.db)
             .await;
-            // 机器人本地急停按钮 / 遥控器急停：同步到服务端状态
-            if code == "estop" {
-                st.hub.set_device_estop(device_id, true);
-                st.hub.publish(ServerEvent::Estop {
-                    device_id: Some(device_id.to_owned()),
-                    active: true,
-                    by: "设备".into(),
-                });
-            }
             st.hub.publish(ServerEvent::RobotEvent {
                 device_id: device_id.to_owned(),
                 level,
@@ -300,21 +412,13 @@ async fn on_message(
                 message,
             });
         }
-        msg @ (RobotToServer::WebrtcAnswer { .. }
-        | RobotToServer::WebrtcIce { .. }
-        | RobotToServer::WebrtcClose { .. }) => st.webrtc.from_robot(st, device_id, msg),
-        RobotToServer::Pong { nonce } => {
-            let rtt = (Utc::now().timestamp_millis() as u64).saturating_sub(nonce);
-            st.hub
-                .set_latency(device_id, rtt.min(u32::MAX as u64) as u32);
-        }
+        _ => {} // 其余消息在读循环里已处理
     }
 }
 
 async fn set_online(st: &AppState, device_id: &str, online: bool) {
     let sql = if online {
-        "UPDATE devices SET status = CASE WHEN status = 'offline' THEN 'online'::device_status ELSE status END,
-         last_seen_at = now() WHERE id = $1 RETURNING status, location, current_task"
+        alerting::ONLINE_STATUS_SQL
     } else {
         "UPDATE devices SET status = 'offline', last_seen_at = now() WHERE id = $1
          RETURNING status, location, current_task"

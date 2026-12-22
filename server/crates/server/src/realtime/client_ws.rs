@@ -1,7 +1,11 @@
 //! 前端实时通道：`GET /api/v1/ws?token=<jwt>`
 //!
 //! - 下行：按订阅过滤的遥测、设备状态、租约、告警、急停事件
-//! - 上行：订阅管理、摇杆 move（高频、无回执）、stop
+//! - 上行：订阅管理、摇杆 move（高频、无回执）、stop、触发急停
+//!
+//! 前端消费过慢时：遥测每台设备只保留最新一帧，点云只保留一帧；其余事件不丢，积压过多则断开重连。
+//!
+//! 登录会话被吊销、角色 / 授权变化时连接会被关闭（关闭码 4001），前端重连后按新权限建立会话。
 //!
 //! 断线保护：
 //! - 连接断开时，对该连接驱动过的设备立即补发 Stop；
@@ -11,29 +15,33 @@
 //! 点云：`{"type":"pointcloud","device_id","enable":true}` 开启后，服务端以二进制帧推送
 //! `[device_id 长度 u8][device_id UTF-8][机器人原始帧：ts i64 LE + N × (f32 x, f32 y) LE]`。
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     body::Bytes,
     extract::{
         State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket},
     },
     response::Response,
 };
 use futures::{SinkExt, StreamExt};
-use tokio::sync::{broadcast::error::RecvError, mpsc};
+use tokio::sync::{Notify, broadcast::error::RecvError, mpsc};
 use uuid::Uuid;
 
 use crate::{
     auth::AuthUser,
-    error::AppResult,
+    error::{AppError, AppResult},
     protocol::{ClientToServer, Command, ServerEvent},
     realtime::webrtc::Offer,
     services::{
-        access, audit,
+        access,
         control::{self, Actor},
-        events,
+        members,
     },
     state::AppState,
 };
@@ -70,10 +78,83 @@ fn json(ev: &ServerEvent) -> Message {
     Message::Text(text.into())
 }
 
-fn error(e: &crate::error::AppError) -> ServerEvent {
+/// 上行消息出错；`request` 与 `device_id` / `session_id` 让前端只处理受影响的部分
+fn error(
+    e: &AppError,
+    request: &str,
+    device_id: Option<&str>,
+    session_id: Option<&str>,
+) -> ServerEvent {
     ServerEvent::Error {
         code: e.code().to_owned(),
         message: e.to_string(),
+        request: Some(request.to_owned()),
+        device_id: device_id.map(str::to_owned),
+        session_id: session_id.map(str::to_owned),
+    }
+}
+
+fn denied(request: &str, device_id: &str) -> ServerEvent {
+    let e = AppError::forbidden(format!("无权访问设备 {device_id}"));
+    error(&e, request, Some(device_id), None)
+}
+
+/// 待发的遥测：每台设备只保留最新一帧
+#[derive(Default)]
+struct LatestTelemetry {
+    /// 消息与发送顺序：先到先发，更新频繁的设备不会挤掉别的设备
+    slots: Mutex<(HashMap<String, Message>, VecDeque<String>)>,
+    wake: Notify,
+}
+
+impl LatestTelemetry {
+    fn put(&self, device_id: &str, msg: Message) {
+        let mut slots = self.slots.lock().expect("telemetry slots");
+        if slots.0.insert(device_id.to_owned(), msg).is_none() {
+            slots.1.push_back(device_id.to_owned());
+        }
+        drop(slots);
+        self.wake.notify_one();
+    }
+
+    /// 取消安全：取出后立即返回，没有中间等待
+    async fn next(&self) -> Message {
+        loop {
+            {
+                let mut slots = self.slots.lock().expect("telemetry slots");
+                let id = slots.1.pop_front();
+                if let Some(m) = id.and_then(|id| slots.0.remove(&id)) {
+                    return m;
+                }
+            }
+            self.wake.notified().await;
+        }
+    }
+}
+
+/// 权限变化或会话失效时返回。每 30 秒复查一次，兜住漏掉的通知
+async fn watch_session(st: AppState, user: AuthUser) {
+    let mut kicks = st.hub.subscribe_kicks();
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.tick().await; // 第一次立即触发，跳过：刚刚验证过
+    loop {
+        tokio::select! {
+            k = kicks.recv() => match k {
+                Ok(k) if k.member_id == user.id
+                    && k.session_id.is_none_or(|s| s == user.session_id)
+                    && k.except != Some(user.session_id) => return,
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+            _ = tick.tick() => {}
+        }
+        match user.still_valid(&st.db).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            // 数据库暂时不可用：不因此断开正在操控的人
+            Err(e) => tracing::warn!(error = %e, "复查登录会话失败"),
+        }
     }
 }
 
@@ -89,24 +170,32 @@ fn cloud_frame(device_id: &str, frame: &Bytes) -> Message {
 async fn handle(st: AppState, user: AuthUser, visible: Option<HashSet<String>>, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     // 写出和接收分离：慢速公网点云不能阻塞上行 Stop / 急停。
-    let (tx, mut replies) = mpsc::channel::<Message>(64);
+    let (tx, mut replies) = mpsc::channel::<Message>(512);
     let (cloud_tx, mut cloud_out) = mpsc::channel::<Message>(1);
+    let telemetry = Arc::new(LatestTelemetry::default());
+    let latest = telemetry.clone();
     let mut writer = tokio::spawn(async move {
         loop {
             let frame = tokio::select! {
                 biased;
                 reply = replies.recv() => reply,
+                t = latest.next() => Some(t),
                 cloud = cloud_out.recv() => cloud,
             };
             let Some(frame) = frame else { break };
+            let last = matches!(frame, Message::Close(_));
             if !matches!(
                 tokio::time::timeout(Duration::from_secs(2), sink.send(frame)).await,
                 Ok(Ok(()))
-            ) {
+            ) || last
+            {
                 break;
             }
         }
     });
+    // 视频信令要查库：放到单独任务按顺序处理，不挡住摇杆和停止
+    let (signal_tx, mut signal_rx) = mpsc::channel::<ClientToServer>(64);
+    let mut guard = tokio::spawn(watch_session(st.clone(), user.clone()));
     let mut events = st.hub.subscribe();
     let mut clouds_rx = st.hub.subscribe_pointcloud();
     let mut conn = Conn {
@@ -115,7 +204,20 @@ async fn handle(st: AppState, user: AuthUser, visible: Option<HashSet<String>>, 
         driving: HashSet::new(),
         clouds: HashSet::new(),
     };
-    let can_see = |id: &str| visible.as_ref().is_none_or(|v| v.contains(id));
+    let visible = Arc::new(visible);
+    let can_see = |id: &str| (*visible).as_ref().is_none_or(|v| v.contains(id));
+    let signaling = tokio::spawn({
+        let (st, user, tx, conn_id) = (st.clone(), user.clone(), tx.clone(), conn.id);
+        async move {
+            while let Some(msg) = signal_rx.recv().await {
+                if let Some(e) = on_signal(&st, &user, conn_id, msg).await
+                    && tx.try_send(json(&e)).is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
 
     tracing::debug!(user = %user.name, "前端已连接");
     st.hub.user_connected(user.id);
@@ -125,6 +227,15 @@ async fn handle(st: AppState, user: AuthUser, visible: Option<HashSet<String>>, 
     loop {
         tokio::select! {
             _ = &mut writer => break,
+            _ = &mut guard => {
+                tracing::info!(user = %user.name, "登录状态或权限已变化，断开前端连接");
+                let _ = tx.try_send(Message::Close(Some(CloseFrame {
+                    code: SESSION_CHANGED,
+                    reason: "登录状态或权限已变化".into(),
+                })));
+                let _ = tokio::time::timeout(Duration::from_secs(1), &mut writer).await;
+                break;
+            }
             frame = stream.next() => {
                 let text = match frame {
                     Some(Ok(Message::Text(t))) => t,
@@ -132,7 +243,40 @@ async fn handle(st: AppState, user: AuthUser, visible: Option<HashSet<String>>, 
                     Some(Ok(_)) => continue,
                 };
                 let reply = match serde_json::from_str::<ClientToServer>(text.as_str()) {
-                    Err(e) => Some(ServerEvent::Error { code: "bad_request".into(), message: format!("无法解析消息：{e}") }),
+                    Err(e) => {
+                        let e = AppError::bad_request(format!("无法解析消息：{e}"));
+                        Some(error(&e, "unknown", None, None))
+                    }
+                    Ok(ClientToServer::Estop { device_id }) => {
+                        if device_id.as_deref().is_some_and(|id| !can_see(id)) {
+                            Some(denied("estop", device_id.as_deref().unwrap_or_default()))
+                        } else if !user.may_estop((*visible).as_ref().is_none_or(|v| !v.is_empty())) {
+                            Some(error(&AppError::forbidden(access::NO_DEVICE_ESTOP), "estop", None, None))
+                        } else {
+                            // 要等机器人确认：放到独立任务，期间继续收摇杆和停止
+                            let (st, user, tx) = (st.clone(), user.clone(), tx.clone());
+                            tokio::spawn(async move {
+                                let r = estop(&st, &user, device_id).await;
+                                let _ = tx.try_send(json(&r));
+                            });
+                            None
+                        }
+                    }
+                    Ok(msg @ (ClientToServer::WebrtcOffer { .. }
+                        | ClientToServer::WebrtcIce { .. }
+                        | ClientToServer::WebrtcClose { .. })) => {
+                        if let ClientToServer::WebrtcOffer { device_id, session_id, .. } = &msg
+                            && !can_see(device_id)
+                        {
+                            let e = AppError::forbidden(format!("无权访问设备 {device_id}"));
+                            Some(error(&e, "webrtc_offer", Some(device_id), Some(session_id)))
+                        } else {
+                            if signal_tx.try_send(msg).is_err() {
+                                tracing::warn!(user = %user.name, "视频信令积压，丢弃一条");
+                            }
+                            None
+                        }
+                    }
                     Ok(msg) => on_message(&st, &user, msg, &mut conn, &can_see).await,
                 };
                 if let Some(r) = reply
@@ -142,7 +286,9 @@ async fn handle(st: AppState, user: AuthUser, visible: Option<HashSet<String>>, 
                 let ev = match ev {
                     Ok(ev) => ev,
                     Err(RecvError::Lagged(n)) => {
-                        tracing::warn!(user = %user.name, skipped = n, "前端消费过慢，丢弃事件");
+                        // 丢了哪些事件无从得知：让前端重新拉取
+                        tracing::warn!(user = %user.name, skipped = n, "事件积压，要求前端重新同步");
+                        if tx.try_send(json(&ServerEvent::Resync)).is_err() { break; }
                         continue;
                     }
                     Err(RecvError::Closed) => break,
@@ -158,7 +304,14 @@ async fn handle(st: AppState, user: AuthUser, visible: Option<HashSet<String>>, 
                         Subs::Some(set) => set.contains(id),
                     },
                 };
-                if deliver && tx.try_send(json(&ev)).is_err() {
+                if !deliver {
+                    continue;
+                }
+                if let ServerEvent::Telemetry { device_id, .. } = &*ev {
+                    if !user.video_only {
+                        telemetry.put(device_id, json(&ev));
+                    }
+                } else if tx.try_send(json(&ev)).is_err() {
                     break;
                 }
             }
@@ -176,6 +329,8 @@ async fn handle(st: AppState, user: AuthUser, visible: Option<HashSet<String>>, 
     }
 
     writer.abort();
+    guard.abort();
+    signaling.abort();
 
     st.webrtc.client_gone(&st, conn.id);
     for id in conn.driving {
@@ -198,14 +353,44 @@ async fn handle(st: AppState, user: AuthUser, visible: Option<HashSet<String>>, 
             .await;
         st.hub
             .publish(ServerEvent::changed("members", Some(user.id)));
-        if !st.leases.held_by(user.id).is_empty() {
+        if !st.leases.driven_by(user.id).is_empty() {
             tokio::spawn(disconnect_guard(st.clone(), user.clone()));
         }
     }
     tracing::debug!(user = %user.name, "前端已断开");
 }
 
-/// 操控者所有连接都断开后的保护：先停车，再释放控制权（重连则取消）
+/// 权限变化、会话被吊销时的关闭码（4000–4999 为应用自定义）
+const SESSION_CHANGED: u16 = 4001;
+
+/// 上行急停：触发并汇总机器人的确认结果
+async fn estop(st: &AppState, user: &AuthUser, device_id: Option<String>) -> ServerEvent {
+    let Some(id) = device_id else {
+        let r = control::trigger_global_estop(st, user).await;
+        return ServerEvent::EstopResult {
+            device_id: None,
+            confirmed: r.confirmed,
+            unconfirmed: r.unconfirmed,
+        };
+    };
+    let ok = matches!(
+        control::estop_device(st, user, &id).await,
+        Ok(r) if r.ok == Some(true)
+    );
+    let (confirmed, unconfirmed) = if ok {
+        (vec![id.clone()], vec![])
+    } else {
+        (vec![], vec![id.clone()])
+    };
+    ServerEvent::EstopResult {
+        device_id: Some(id),
+        confirmed,
+        unconfirmed,
+    }
+}
+
+/// 操控者所有连接都断开后的保护：先停车，再释放控制权（重连则取消）。
+/// 覆盖单机控制和自己发起的联调会话
 async fn disconnect_guard(st: AppState, user: AuthUser) {
     let p = st.safety.policies();
     let stop_after = Duration::from_secs(p.disconnect_stop_secs.max(0) as u64);
@@ -215,7 +400,7 @@ async fn disconnect_guard(st: AppState, user: AuthUser) {
     if st.hub.is_user_online(user.id) {
         return;
     }
-    for lease in st.leases.held_by(user.id) {
+    for lease in st.leases.driven_by(user.id) {
         let _ = control::execute(
             &st,
             Actor::System("操控者断线"),
@@ -230,39 +415,58 @@ async fn disconnect_guard(st: AppState, user: AuthUser) {
     if st.hub.is_user_online(user.id) {
         return;
     }
-    for lease in st.leases.held_by(user.id) {
-        if st
-            .leases
-            .release(&lease.device_id, Some(user.id))
-            .await
-            .is_ok()
-        {
-            let label = audit::device_label(&st, &lease.device_id).await;
-            events::record(
-                &st,
-                &lease.device_id,
-                format!(
-                    "{} 断线超过 {} 秒，自动释放控制权",
-                    user.name,
-                    release_after.as_secs()
-                ),
-                "warning",
-            )
-            .await;
-            audit::record_system(
-                &st,
-                audit::Kind::Control,
-                format!(
-                    "{} 断线超过 {} 秒，自动释放 {label} 的控制权",
-                    user.name,
-                    release_after.as_secs()
-                ),
-                &label,
-                serde_json::json!({ "holder": user.id }),
-            )
-            .await;
+    let why = format!(
+        "{} 断线超过 {} 秒，自动释放控制权",
+        user.name,
+        release_after.as_secs()
+    );
+    members::release_all(&st, user.id, &why).await;
+}
+
+/// 视频信令
+async fn on_signal(
+    st: &AppState,
+    user: &AuthUser,
+    conn_id: Uuid,
+    msg: ClientToServer,
+) -> Option<ServerEvent> {
+    let (request, device_id, session_id, result) = match msg {
+        ClientToServer::WebrtcOffer {
+            device_id,
+            session_id,
+            sdp,
+            streams,
+        } => {
+            let offer = Offer {
+                device_id: device_id.clone(),
+                session_id: session_id.clone(),
+                sdp,
+                streams,
+            };
+            let r = st.webrtc.offer(st, user, conn_id, offer).await;
+            ("webrtc_offer", device_id, session_id, r)
         }
-    }
+        ClientToServer::WebrtcIce {
+            device_id,
+            session_id,
+            candidate,
+        } => {
+            let r = st
+                .webrtc
+                .ice(st, conn_id, &device_id, &session_id, candidate);
+            ("webrtc_ice", device_id, session_id, r)
+        }
+        ClientToServer::WebrtcClose {
+            device_id,
+            session_id,
+        } => {
+            let r = st.webrtc.close(st, conn_id, &device_id, &session_id);
+            ("webrtc_close", device_id, session_id, r)
+        }
+        _ => return None,
+    };
+    let e = result.err()?;
+    Some(error(&e, request, Some(&device_id), Some(&session_id)))
 }
 
 async fn on_message(
@@ -273,12 +477,11 @@ async fn on_message(
     can_see: &impl Fn(&str) -> bool,
 ) -> Option<ServerEvent> {
     let Conn {
-        id: conn_id,
+        id: _,
         subs,
         driving,
         clouds,
     } = conn;
-    let conn_id = *conn_id;
     match msg {
         ClientToServer::Subscribe { device_ids } => {
             if device_ids.is_empty() {
@@ -316,10 +519,7 @@ async fn on_message(
             wz,
         } => {
             if !can_see(&device_id) {
-                return Some(ServerEvent::Error {
-                    code: "forbidden".into(),
-                    message: format!("无权访问设备 {device_id}"),
-                });
+                return Some(denied("move", &device_id));
             }
             match control::execute(
                 st,
@@ -334,28 +534,26 @@ async fn on_message(
                     driving.insert(device_id);
                     None
                 }
-                Err(e) => Some(error(&e)),
+                Err(e) => Some(error(&e, "move", Some(&device_id), None)),
             }
         }
         ClientToServer::Stop { device_id } => {
             if !can_see(&device_id) {
-                return Some(ServerEvent::Error {
-                    code: "forbidden".into(),
-                    message: format!("无权访问设备 {device_id}"),
-                });
+                return Some(denied("stop", &device_id));
             }
             driving.remove(&device_id);
             control::execute(st, Actor::User(user), &device_id, Command::Stop, false)
                 .await
                 .err()
-                .map(|e| error(&e))
+                .map(|e| error(&e, "stop", Some(&device_id), None))
         }
         ClientToServer::Pointcloud { device_id, enable } => {
             if !can_see(&device_id) {
-                return Some(ServerEvent::Error {
-                    code: "forbidden".into(),
-                    message: format!("无权访问设备 {device_id}"),
-                });
+                return Some(denied("pointcloud", &device_id));
+            }
+            if enable && user.video_only {
+                let e = AppError::forbidden("该账号只能查看视频");
+                return Some(error(&e, "pointcloud", Some(&device_id), None));
             }
             if enable {
                 clouds.insert(device_id);
@@ -365,50 +563,10 @@ async fn on_message(
             None
         }
         ClientToServer::Ping { nonce } => Some(ServerEvent::Pong { nonce }),
-        ClientToServer::WebrtcOffer {
-            device_id,
-            session_id,
-            sdp,
-            streams,
-        } => {
-            if !can_see(&device_id) {
-                return Some(ServerEvent::Error {
-                    code: "forbidden".into(),
-                    message: format!("无权访问设备 {device_id}"),
-                });
-            }
-            st.webrtc
-                .offer(
-                    st,
-                    user,
-                    conn_id,
-                    Offer {
-                        device_id,
-                        session_id,
-                        sdp,
-                        streams,
-                    },
-                )
-                .await
-                .err()
-                .map(|e| error(&e))
-        }
-        ClientToServer::WebrtcIce {
-            device_id,
-            session_id,
-            candidate,
-        } => st
-            .webrtc
-            .ice(st, conn_id, &device_id, &session_id, candidate)
-            .err()
-            .map(|e| error(&e)),
-        ClientToServer::WebrtcClose {
-            device_id,
-            session_id,
-        } => st
-            .webrtc
-            .close(st, conn_id, &device_id, &session_id)
-            .err()
-            .map(|e| error(&e)),
+        // 在 handle 里单独处理
+        ClientToServer::Estop { .. }
+        | ClientToServer::WebrtcOffer { .. }
+        | ClientToServer::WebrtcIce { .. }
+        | ClientToServer::WebrtcClose { .. } => None,
     }
 }

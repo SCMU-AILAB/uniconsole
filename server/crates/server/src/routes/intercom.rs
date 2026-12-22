@@ -23,15 +23,20 @@ use crate::{
 };
 
 /// 播报对象：全部设备 + 各设备分组 + 单台设备
-async fn targets(st: &AppState) -> AppResult<Vec<(String, String, Vec<String>)>> {
-    let devices: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, name FROM devices ORDER BY code")
-            .fetch_all(&st.db)
-            .await?;
+async fn targets(st: &AppState, user: &AuthUser) -> AppResult<Vec<(String, String, Vec<String>)>> {
+    let visible = access::visible_devices(&st.db, user).await?;
+    let devices: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, name FROM devices WHERE $1::text[] IS NULL OR id = ANY($1) ORDER BY code",
+    )
+    .bind(&visible)
+    .fetch_all(&st.db)
+    .await?;
     let groups: Vec<(String, String, Vec<String>)> = sqlx::query_as(
         "SELECT g.id, g.name, COALESCE(array_agg(d.id ORDER BY d.code) FILTER (WHERE d.id IS NOT NULL), '{}')
-         FROM device_groups g LEFT JOIN devices d ON d.group_id = g.id GROUP BY g.id, g.name, g.sort ORDER BY g.sort, g.name",
+         FROM device_groups g LEFT JOIN devices d ON d.group_id = g.id
+              AND ($1::text[] IS NULL OR d.id = ANY($1)) GROUP BY g.id, g.name, g.sort ORDER BY g.sort, g.name",
     )
+    .bind(&visible)
     .fetch_all(&st.db)
     .await?;
     let mut out = vec![(
@@ -53,8 +58,8 @@ async fn targets(st: &AppState) -> AppResult<Vec<(String, String, Vec<String>)>>
 }
 
 /// GET /intercom/targets：`[{id, label, device_ids}]`，id 为 `all` / `group:<分组>` / `device:<设备>`
-pub async fn list_targets(State(st): State<AppState>, _user: AuthUser) -> AppResult<Json<Value>> {
-    let out: Vec<Value> = targets(&st)
+pub async fn list_targets(State(st): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
+    let out: Vec<Value> = targets(&st, &user)
         .await?
         .into_iter()
         .map(|(id, label, ids)| json!({ "id": id, "label": label, "device_ids": ids }))
@@ -89,7 +94,7 @@ pub async fn broadcast(
     if text.is_empty() || text.chars().count() > 200 {
         return Err(AppError::bad_request("播报内容需要 1–200 个字"));
     }
-    let (_, label, ids) = targets(&st)
+    let (_, label, ids) = targets(&st, &user)
         .await?
         .into_iter()
         .find(|(id, _, _)| *id == req.target_id)

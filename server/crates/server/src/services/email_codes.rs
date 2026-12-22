@@ -127,30 +127,24 @@ pub async fn revoke(st: &AppState, purpose: &str, email: &str) {
 
 /// 校验验证码；成功后作废（一次性）
 pub async fn consume(st: &AppState, purpose: &str, email: &str, code: &str) -> AppResult<()> {
-    let row: Option<(String, i32)> = sqlx::query_as(
-        "SELECT code_hash, attempts FROM email_codes
-         WHERE email = $1 AND purpose = $2 AND expires_at > now()",
+    // 先占用一次尝试机会再比对：并发提交也不能超过上限
+    let hash: Option<String> = sqlx::query_scalar(
+        "UPDATE email_codes SET attempts = attempts + 1
+         WHERE email = $1 AND purpose = $2 AND expires_at > now() AND attempts < $3
+         RETURNING code_hash",
     )
     .bind(email)
     .bind(purpose)
+    .bind(MAX_ATTEMPTS)
     .fetch_optional(&st.db)
     .await?;
-    let Some((hash, attempts)) = row else {
-        return Err(AppError::bad_request("验证码无效或已过期，请重新获取"));
+    let Some(hash) = hash else {
+        return Err(AppError::bad_request(
+            "验证码已过期或错误次数过多，请重新获取",
+        ));
     };
-    if attempts >= MAX_ATTEMPTS {
-        revoke(st, purpose, email).await;
-        return Err(AppError::bad_request("验证码错误次数过多，请重新获取"));
-    }
     let given = hash_code(&st.cfg.jwt_secret, purpose, email, code.trim());
     if !crate::util::constant_time_eq(given.as_bytes(), hash.as_bytes()) {
-        sqlx::query(
-            "UPDATE email_codes SET attempts = attempts + 1 WHERE email = $1 AND purpose = $2",
-        )
-        .bind(email)
-        .bind(purpose)
-        .execute(&st.db)
-        .await?;
         return Err(AppError::bad_request("验证码错误"));
     }
     // 并发提交同一个验证码时只有一个能删掉这一行

@@ -15,7 +15,6 @@
 use std::time::Duration;
 
 use axum::{
-    Json,
     body::{Body, Bytes},
     extract::{Path, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
@@ -60,10 +59,7 @@ pub async fn proxy(
     if body.len() > MAX_BODY {
         return Err(AppError::bad_request("请求体过大"));
     }
-    if rest.split('/').any(|seg| seg == ".." || seg == ".") {
-        return Err(AppError::bad_request("路径不合法"));
-    }
-    let mut url = format!("{base}/{rest}");
+    let mut url = format!("{base}/{}", forward_path(&rest)?);
     if let Some(q) = uri.query() {
         url.push('?');
         url.push_str(q);
@@ -111,6 +107,19 @@ pub async fn proxy(
         .map_err(|e| AppError::Internal(e.into()))
 }
 
+/// `rest` 是解码后的路径：逐段重新编码再转发，`%2e%2e`、`?`、`#` 都不能改变目标路径
+fn forward_path(rest: &str) -> AppResult<String> {
+    let mut out = Vec::new();
+    for seg in rest.split('/') {
+        let plain = seg.to_lowercase().replace("%2e", ".");
+        if plain == ".." || plain == "." || seg.contains('\\') {
+            return Err(AppError::bad_request("路径不合法"));
+        }
+        out.push(percent_encode(seg));
+    }
+    Ok(out.join("/"))
+}
+
 fn percent_encode(s: &str) -> String {
     s.bytes()
         .map(|b| {
@@ -134,7 +143,7 @@ pub struct AgentEvent {
 pub async fn push_event(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<AgentEvent>,
+    body: Body,
 ) -> AppResult<StatusCode> {
     let Some(expected) = &st.cfg.agent_token else {
         return Err(AppError::not_implemented("智能体服务"));
@@ -146,6 +155,12 @@ pub async fn push_event(
     if !given.is_some_and(|g| constant_time_eq(g.as_bytes(), expected.as_bytes())) {
         return Err(AppError::Unauthorized);
     }
+    // 令牌通过之后才读取和解析请求体
+    let bytes = axum::body::to_bytes(body, MAX_BODY)
+        .await
+        .map_err(|_| AppError::bad_request("请求体过大"))?;
+    let req: AgentEvent = serde_json::from_slice(&bytes)
+        .map_err(|e| AppError::bad_request(format!("请求体不合法：{e}")))?;
     let ok_type = req.event["type"]
         .as_str()
         .is_some_and(|t| matches!(t, "agent_message" | "agent_delta" | "agent_plan"));
@@ -164,6 +179,15 @@ pub async fn push_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_paths_stay_inside() {
+        assert_eq!(forward_path("a/b c").unwrap(), "a/b%20c");
+        assert_eq!(forward_path("a?x=1#y").unwrap(), "a%3Fx%3D1%23y");
+        for bad in ["../x", "a/../b", "a/%2e%2E/b", ".", "a\\..\\b"] {
+            assert!(forward_path(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn helpers() {

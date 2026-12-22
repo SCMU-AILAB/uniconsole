@@ -109,6 +109,21 @@ pub fn filename(r: &RecordingRow) -> String {
     )
 }
 
+/// 单次导出的上限：设备数 × 时长。整个文件在内存里生成，太长会耗尽内存
+const MAX_DEVICE_HOURS: i64 = 24;
+/// 同时生成的导出文件数
+static EXPORTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+pub fn ensure_exportable(r: &RecordingRow) -> AppResult<()> {
+    let hours = (r.end_at - r.start_at).num_seconds() * r.device_ids.len() as i64;
+    if hours > MAX_DEVICE_HOURS * 3600 {
+        return Err(AppError::bad_request(format!(
+            "录制太长：单次最多导出 {MAX_DEVICE_HOURS} 小时（多台设备累加），请先剪出需要的片段"
+        )));
+    }
+    Ok(())
+}
+
 fn nanos(t: DateTime<Utc>) -> u64 {
     t.timestamp_nanos_opt().unwrap_or(0).max(0) as u64
 }
@@ -164,6 +179,8 @@ impl Topics<'_> {
 
 /// 生成整段录制的 MCAP 文件
 pub async fn build_mcap(st: &AppState, r: &RecordingRow) -> AppResult<Vec<u8>> {
+    ensure_exportable(r)?;
+    let _permit = EXPORTS.acquire().await.map_err(anyhow::Error::from)?;
     let telemetry: Vec<(String, DateTime<Utc>, Value)> = sqlx::query_as(
         "SELECT device_id, ts, data FROM telemetry
          WHERE device_id = ANY($1) AND ts >= $2 AND ts <= $3 ORDER BY ts",

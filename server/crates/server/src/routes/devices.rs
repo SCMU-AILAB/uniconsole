@@ -17,6 +17,7 @@ use crate::{
     services::{
         access, audit,
         control::{self, Actor, CommandResult},
+        members,
     },
     state::AppState,
 };
@@ -34,7 +35,12 @@ fn view(st: &AppState, d: DeviceRow, lease: Option<crate::models::Lease>) -> Dev
             .connected_at
             .filter(|_| online)
             .map(|c| (Utc::now() - c).num_seconds()),
-        estop: st.safety.is_global_estop() || st.hub.is_device_estopped(&d.id),
+        estop: st.estop.is_active(&d.id),
+        estop_by: st
+            .estop
+            .device(&d.id)
+            .or_else(|| st.estop.global())
+            .map(|e| e.by),
         user_id: lease
             .as_ref()
             .filter(|l| l.holder_kind == LeaseHolderKind::User)
@@ -115,6 +121,13 @@ pub struct CreateDevice {
     pub location: Option<String>,
 }
 
+/// 围栏的「适用设备」按名称 / 编号匹配，设备增删改名后要同步
+async fn reload_labels(st: &AppState) {
+    if let Err(e) = st.geofence.reload_labels(&st.db).await {
+        tracing::warn!(error = %e, "更新围栏的设备名称失败");
+    }
+}
+
 fn devices_changed(st: &AppState, id: Option<&str>) {
     st.hub.publish(ServerEvent::changed("devices", id));
 }
@@ -169,6 +182,7 @@ pub async fn create(
         json!({ "id": row.id }),
     )
     .await;
+    reload_labels(&st).await;
     devices_changed(&st, Some(&row.id));
     Ok((
         StatusCode::CREATED,
@@ -195,6 +209,11 @@ pub async fn update(
     if req.owner_id.is_some() && user.role != Role::Admin {
         return Err(AppError::forbidden("只有平台管理员可以更换设备管理者"));
     }
+    let old_owner: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT owner_id FROM devices WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&st.db)
+            .await?;
     let row: DeviceRow = sqlx::query_as(
         "UPDATE devices SET name = COALESCE($2, name), group_id = COALESCE($3, group_id),
          location = COALESCE($4, location), owner_id = COALESCE($5, owner_id),
@@ -218,6 +237,12 @@ pub async fn update(
         json!({}),
     )
     .await;
+    if row.owner_id != old_owner
+        && let Some(m) = old_owner
+    {
+        members::permissions_changed(&st, m).await;
+    }
+    reload_labels(&st).await;
     devices_changed(&st, Some(&id));
     let lease = st.leases.full(&id).await?;
     Ok(Json(view(&st, row, lease)))
@@ -231,12 +256,20 @@ pub async fn remove(
     if user.role != Role::Admin {
         return Err(AppError::forbidden("只有平台管理员可以删除设备"));
     }
+    // 先停下：删除后就再也管不到它了
+    let stop = Actor::System("删除设备");
+    let _ = control::execute(&st, stop, &id, Command::Stop, false).await;
     let name: Option<String> =
         sqlx::query_scalar("DELETE FROM devices WHERE id = $1 RETURNING name")
             .bind(&id)
             .fetch_optional(&st.db)
             .await?;
     let name = name.ok_or_else(|| AppError::not_found("设备不存在"))?;
+    st.hub.kick_robot(&id);
+    st.hub.forget_device(&id);
+    st.leases.forget_device(&id);
+    st.estop.forget(&id);
+    reload_labels(&st).await;
     audit::record(
         &st,
         &user,
@@ -250,7 +283,7 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// POST /devices/{id}/token：轮换接入令牌（旧令牌立即失效，下次重连时生效）
+/// POST /devices/{id}/token：轮换接入令牌（旧令牌立即失效，用旧令牌的连接同时断开）
 pub async fn rotate_token(
     State(st): State<AppState>,
     user: AuthUser,
@@ -268,6 +301,7 @@ pub async fn rotate_token(
     if res.rows_affected() == 0 {
         return Err(AppError::not_found("设备不存在"));
     }
+    st.hub.kick_robot(&id);
     let label = audit::device_label(&st, &id).await;
     audit::record(
         &st,
@@ -286,6 +320,7 @@ pub async fn telemetry_latest(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Option<Telemetry>>> {
+    user.require_sensor_data()?;
     access::require_device(&st.db, &user, Perm::ViewSensors, &id).await?;
     Ok(Json(st.hub.live(&id).telemetry))
 }
@@ -318,6 +353,7 @@ pub async fn telemetry_history(
     Path(id): Path<String>,
     Query(q): Query<HistoryQuery>,
 ) -> AppResult<Json<Value>> {
+    user.require_sensor_data()?;
     access::require_device(&st.db, &user, Perm::ViewSensors, &id).await?;
     let mut samples: Vec<Sample> = sqlx::query_as(
         "SELECT ts, battery, max_motor_temp, latency_ms, voltage, current, pitch, roll, vx,
@@ -354,12 +390,12 @@ pub async fn send_command(
     Path(id): Path<String>,
     Json(req): Json<SendCommand>,
 ) -> AppResult<Json<CommandResult>> {
-    let perm = if req.command.is_motion() {
-        Perm::HoldLease
+    // 只有停止和急停人人可用；播报、解除急停等不检查租约，但仍要求对这台设备有控制权限
+    if matches!(req.command, Command::Stop | Command::Estop { drill: false }) {
+        access::require_estop(&st.db, &user, Some(&id)).await?;
     } else {
-        Perm::Estop
-    };
-    access::require_device(&st.db, &user, perm, &id).await?;
+        access::require_device(&st.db, &user, Perm::HoldLease, &id).await?;
+    }
     Ok(Json(
         control::execute(&st, Actor::User(&user), &id, req.command, req.wait).await?,
     ))
@@ -435,40 +471,44 @@ pub struct EstopReq {
     pub active: bool,
 }
 
-/// POST /devices/{id}/estop：单机急停 / 解除。急停任何人可触发；解除规则见 control::execute。
+/// POST /devices/{id}/estop：单机急停 / 解除。能看到设备的人都可以触发；解除规则见 control。
+///
+/// 设备离线也会记录状态，等它上线时生效。`confirmed = false` 表示机器人没有确认，
+/// 不能当作已经停下 / 已经解除
 pub async fn estop(
     State(st): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<EstopReq>,
 ) -> AppResult<Json<Value>> {
-    access::require_device(&st.db, &user, Perm::Estop, &id).await?;
-    let cmd = if req.active {
-        Command::Estop { drill: false }
+    if req.active {
+        access::require_estop(&st.db, &user, Some(&id)).await?;
     } else {
-        Command::ReleaseEstop
+        access::require_device(&st.db, &user, Perm::HoldLease, &id).await?;
+    }
+    let result = if req.active {
+        control::estop_device(&st, &user, &id).await
+    } else {
+        control::execute(&st, Actor::User(&user), &id, Command::ReleaseEstop, true).await
     };
-    // 急停：即使设备离线也要记录状态，等它上线时 Welcome 会带上急停标志
-    let sent = match control::execute(&st, Actor::User(&user), &id, cmd, false).await {
-        Ok(_) => true,
-        Err(AppError::RobotOffline(_)) => false,
+    let (delivered, confirmed, message) = match result {
+        Ok(r) => (true, r.ok == Some(true), r.message),
+        Err(e @ AppError::RobotOffline(_)) => (false, false, Some(e.to_string())),
+        Err(e @ AppError::Timeout) => (true, false, Some(e.to_string())),
         Err(e) => return Err(e),
     };
-    let label = audit::device_label(&st, &id).await;
-    audit::record(
-        &st,
-        &user,
-        audit::Kind::Control,
-        if req.active {
-            format!("急停 {label}")
-        } else {
-            format!("解除 {label} 的急停")
-        },
-        &label,
-        json!({ "delivered": sent }),
-    )
-    .await;
-    Ok(Json(json!({ "estop": req.active, "delivered": sent })))
+    if !req.active {
+        let label = audit::device_label(&st, &id).await;
+        let detail = json!({ "delivered": delivered, "confirmed": confirmed });
+        let text = format!("解除 {label} 的急停");
+        audit::record(&st, &user, audit::Kind::Control, text, &label, detail).await;
+    }
+    Ok(Json(json!({
+        "estop": st.estop.is_active(&id),
+        "delivered": delivered,
+        "confirmed": confirmed,
+        "message": message,
+    })))
 }
 
 // ───────── 设备分组 ─────────

@@ -1,15 +1,11 @@
-//! 全局急停状态与安全策略（Safety.dc.html），内存缓存 + 数据库持久化。
+//! 安全策略（Safety.dc.html），内存缓存 + 数据库持久化。急停状态见 `services::estop`。
 //! 策略字段名与前端 `SafetyPolicies`（lib/data/models/safety.dart）一致。
 
-use std::sync::{
-    RwLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
-use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 
@@ -97,7 +93,7 @@ impl Policies {
         in_range(
             "heartbeat_timeout_ms",
             self.heartbeat_timeout_ms as f64,
-            300.0,
+            1000.0, // 再短会被普通的网络抖动误判为断联
             60_000.0,
         )?;
         in_range("speed_limit", self.speed_limit as f64, 0.1, 5.0)?;
@@ -135,42 +131,23 @@ impl Policies {
 }
 
 pub struct SafetyService {
-    global_estop: AtomicBool,
     policies: RwLock<Policies>,
 }
 
 impl SafetyService {
     pub async fn load(db: &PgPool) -> anyhow::Result<Self> {
-        let (estop, policies): (bool, Value) =
-            sqlx::query_as("SELECT global_estop, policies FROM safety_state WHERE id = 1")
-                .fetch_one(db)
-                .await?;
+        let policies: Value = sqlx::query_scalar("SELECT policies FROM safety_state WHERE id = 1")
+            .fetch_one(db)
+            .await?;
+        let mut policies: Policies = serde_json::from_value(policies).unwrap_or_default();
+        policies.heartbeat_timeout_ms = policies.heartbeat_timeout_ms.max(1000);
         Ok(Self {
-            global_estop: AtomicBool::new(estop),
-            policies: RwLock::new(serde_json::from_value(policies).unwrap_or_default()),
+            policies: RwLock::new(policies),
         })
-    }
-
-    pub fn is_global_estop(&self) -> bool {
-        self.global_estop.load(Ordering::SeqCst)
     }
 
     pub fn policies(&self) -> Policies {
         self.policies.read().expect("policies lock").clone()
-    }
-
-    pub async fn set_global_estop(&self, db: &PgPool, on: bool, by: Option<Uuid>) -> AppResult<()> {
-        // 先改内存：急停要立即生效，数据库写入失败也不能阻止急停
-        self.global_estop.store(on, Ordering::SeqCst);
-        sqlx::query(
-            "UPDATE safety_state SET global_estop = $1, estop_by = $2,
-             estop_at = CASE WHEN $1 THEN now() ELSE estop_at END WHERE id = 1",
-        )
-        .bind(on)
-        .bind(by)
-        .execute(db)
-        .await?;
-        Ok(())
     }
 
     /// 局部更新策略：传入的字段覆盖现有值；未知字段 400

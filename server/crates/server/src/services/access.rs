@@ -22,7 +22,7 @@ pub async fn require_device(
         Access::None => Err(AppError::forbidden("没有权限执行该操作")),
         Access::Scoped => {
             let row: Option<(bool,)> = sqlx::query_as(
-                "SELECT (d.owner_id = $2 OR EXISTS (
+                "SELECT (d.owner_id IS NOT DISTINCT FROM $2 OR EXISTS (
                      SELECT 1 FROM device_grants g WHERE g.device_id = d.id AND g.member_id = $2))
                  FROM devices d WHERE d.id = $1",
             )
@@ -36,6 +36,22 @@ pub async fn require_device(
                 Some((false,)) => Err(AppError::forbidden("你没有该设备的权限")),
             }
         }
+    }
+}
+
+pub const NO_DEVICE_ESTOP: &str = "账号还没有任何设备的权限，不能触发急停；请联系管理员授权";
+
+/// 急停不需要控制权，任何能看到设备的人都可以触发。
+/// 例外：自助注册后还没被授权任何设备的账号，不能让整个车队停下
+pub async fn require_estop(db: &PgPool, user: &AuthUser, device_id: Option<&str>) -> AppResult<()> {
+    if let Some(id) = device_id {
+        return require_device(db, user, Perm::ViewDevice, id).await;
+    }
+    let visible = visible_devices(db, user).await?;
+    if user.may_estop(visible.is_none_or(|v| !v.is_empty())) {
+        Ok(())
+    } else {
+        Err(AppError::forbidden(NO_DEVICE_ESTOP))
     }
 }
 

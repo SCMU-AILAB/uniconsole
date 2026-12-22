@@ -18,7 +18,7 @@ use crate::{
     protocol::{Command, MotionMode, ServerEvent},
     services::{
         access,
-        alerting::{AUTO_ACTIONS, add_event, default_metric_label},
+        alerting::{self, AUTO_ACTIONS, add_event, default_metric_label},
         audit,
         control::{self, Actor, CommandResult},
         events, notify, settings,
@@ -227,6 +227,11 @@ pub async fn update(
         && let (Some(d), Some(r)) = (&a.device_id, a.rule_id)
     {
         st.alerts.on_closed(d, r);
+    }
+    if a.state != before.state
+        && let Some(d) = &a.device_id
+    {
+        alerting::refresh_device_status(&st, d).await;
     }
     st.hub.publish(ServerEvent::Alert {
         alert_id: a.id,

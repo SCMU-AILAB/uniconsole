@@ -16,7 +16,8 @@ use crate::{
     error::{AppError, AppResult},
     models::{AuditEntry, Member, MemberRow, Role},
     protocol::ServerEvent,
-    services::{audit, members},
+    realtime::Kick,
+    services::{access, audit, members},
     state::AppState,
     util::{double_option, normalize_handle},
 };
@@ -38,18 +39,36 @@ fn changed(st: &AppState, id: Uuid) {
     st.hub.publish(ServerEvent::changed("members", Some(id)));
 }
 
-/// 邮箱只给管理员和本人看
-fn mask_email(user: &AuthUser, mut m: Member) -> Member {
-    if !user.is_admin() && m.id != user.id {
-        m.email = None;
+/// 其他成员的资料：管理员看全部；设备管理者要分配设备，看得到授权但看不到邮箱；
+/// 使用者和观察者只看得到名字、角色、头像颜色和是否在线
+fn mask(user: &AuthUser, mut m: Member) -> Member {
+    if user.is_admin() || m.id == user.id {
+        return m;
+    }
+    m.email = None;
+    if user.role != Role::Owner {
+        m.granted_device_ids = Vec::new();
+        m.expires_at = None;
+        m.last_seen = None;
+        m.two_factor = false;
     }
     m
 }
 
+/// 还没有任何设备权限的账号（多为自助注册）只能看到自己
+async fn sees_members(st: &AppState, user: &AuthUser) -> AppResult<bool> {
+    let visible = access::visible_devices(&st.db, user).await?;
+    Ok(visible.is_none_or(|v| !v.is_empty()))
+}
+
 pub async fn list(State(st): State<AppState>, user: AuthUser) -> AppResult<Json<Vec<Member>>> {
+    let all = sees_members(&st, &user).await?;
     let list = members::list(&st).await?;
     Ok(Json(
-        list.into_iter().map(|m| mask_email(&user, m)).collect(),
+        list.into_iter()
+            .filter(|m| all || m.id == user.id)
+            .map(|m| mask(&user, m))
+            .collect(),
     ))
 }
 
@@ -58,7 +77,10 @@ pub async fn get(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Member>> {
-    Ok(Json(mask_email(&user, members::load(&st, id).await?)))
+    if id != user.id && !sees_members(&st, &user).await? {
+        return Err(AppError::not_found("成员不存在"));
+    }
+    Ok(Json(mask(&user, members::load(&st, id).await?)))
 }
 
 #[derive(Deserialize)]
@@ -302,6 +324,16 @@ pub async fn update(
     if req.disabled == Some(true) {
         members::revoke_sessions(&st, id, None).await?;
     }
+    if (row.role, row.disabled, row.expires_at, row.video_only)
+        != (
+            before.role,
+            before.disabled,
+            before.expires_at,
+            before.video_only,
+        )
+    {
+        members::permissions_changed(&st, id).await;
+    }
 
     let mut changes = Vec::new();
     if row.role != before.role {
@@ -365,6 +397,17 @@ pub async fn remove(
     if role == Role::Admin && members::other_active_admins(&st, id).await? == 0 {
         return Err(AppError::conflict("至少要保留一名平台管理员"));
     }
+    // 先停车、释放控制权、断开连接，再删账号
+    members::release_all(&st, id, "成员已移除，控制权被收回").await;
+    st.hub.kick_user(Kick {
+        member_id: id,
+        session_id: None,
+        except: None,
+    });
+    sqlx::query("DELETE FROM fleet_sessions WHERE owner_id = $1")
+        .bind(id)
+        .execute(&st.db)
+        .await?;
     let name: String = sqlx::query_scalar("DELETE FROM members WHERE id = $1 RETURNING name")
         .bind(id)
         .fetch_one(&st.db)
@@ -384,9 +427,12 @@ pub async fn remove(
 
 pub async fn grants(
     State(st): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Vec<String>>> {
+    if id != user.id && user.access(Perm::AssignUsers) == Access::None {
+        return Err(AppError::forbidden("没有权限查看授权设备"));
+    }
     Ok(Json(
         sqlx::query_scalar(
             "SELECT device_id FROM device_grants WHERE member_id = $1 ORDER BY device_id",
@@ -452,11 +498,22 @@ pub async fn put_grants(
         json!({ "device_ids": req.device_ids }),
     )
     .await;
+    members::permissions_changed(&st, id).await;
     changed(&st, id);
     grants(State(st), user, Path(id)).await
 }
 
 // ───────── 审计 ─────────
+
+/// CSV 单元格。以 = + - @ 等开头的内容会被 Excel 当成公式执行，前面加单引号
+fn csv_cell(s: &str) -> String {
+    let guard = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        "'"
+    } else {
+        ""
+    };
+    format!("\"{guard}{}\"", s.replace('"', "\"\""))
+}
 
 #[derive(Deserialize)]
 pub struct AuditQuery {
@@ -499,17 +556,16 @@ pub async fn audit_csv(
     user.require(Perm::ManageMembers)?;
     q.limit = Some(q.limit.unwrap_or(10_000));
     let rows = query_audit(&st, &q, 50_000).await?;
-    let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let mut out = String::from("\u{feff}时间,操作人,操作,对象,分类,客户端\n");
     for r in rows {
         out.push_str(&format!(
             "{},{},{},{},{},{}\n",
             r.at.to_rfc3339(),
-            esc(&r.actor),
-            esc(&r.action),
-            esc(&r.target),
+            csv_cell(&r.actor),
+            csv_cell(&r.action),
+            csv_cell(&r.target),
             r.kind,
-            esc(&r.client)
+            csv_cell(&r.client)
         ));
     }
     audit::record(
@@ -531,4 +587,16 @@ pub async fn audit_csv(
         ],
         out,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::csv_cell;
+
+    #[test]
+    fn csv_cells_are_quoted_and_not_formulas() {
+        assert_eq!(csv_cell("a\"b"), "\"a\"\"b\"");
+        assert_eq!(csv_cell("=HYPERLINK(1)"), "\"'=HYPERLINK(1)\"");
+        assert_eq!(csv_cell("急停 Alpha"), "\"急停 Alpha\"");
+    }
 }

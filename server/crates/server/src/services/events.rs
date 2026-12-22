@@ -2,6 +2,12 @@
 
 use crate::{models::DeviceEvent, protocol::ServerEvent, state::AppState};
 
+/// 同 [`record`]，不等待写库：用于停止、急停这类不能被数据库拖住的路径
+pub fn spawn_record(st: &AppState, device_id: &str, text: impl Into<String>, tone: &'static str) {
+    let (st, id, text) = (st.clone(), device_id.to_owned(), text.into());
+    tokio::spawn(async move { record(&st, &id, text, tone).await });
+}
+
 /// tone：info | success | warning | critical | neutral
 pub async fn record(st: &AppState, device_id: &str, text: impl Into<String>, tone: &str) {
     let text = text.into();

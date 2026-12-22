@@ -22,7 +22,7 @@
 | 404 | not_found | |
 | 409 | conflict | 已存在、申请已处理、设备被占用。涉及设备时带 `device_ids: [...]`，前端据此标红 |
 | 423 | estop_active | 急停中拒绝运动指令 |
-| 429 | too_many_requests | 登录失败过多（同一账号 + IP 15 分钟内 5 次，锁定 60 秒） |
+| 429 | too_many_requests | 登录尝试过多：同一账号 + IP 15 分钟内 5 次失败锁定 60 秒；同一 IP 每分钟最多 30 次。改密码、开关二次验证的错误次数同样限制 |
 | 501 | not_implemented | 已规划、尚未实现的接口 |
 | 502 | upstream_unavailable | 依赖的外部服务（智能体）不可用 |
 | 503 | robot_offline | 设备不在线 |
@@ -54,7 +54,8 @@
 ### 认证
 
 登录态由服务端会话管理：JWT 里只有成员 id 和会话 id。退出登录、在其他设备上踢下线、停用账号、
-修改角色都**立即生效**（下一次请求就会 401 / 403）。令牌有效期 12 小时（`expires_in`，秒）。
+修改角色 / 授权都**立即生效**：下一次请求就会 401 / 403，已建立的实时连接以关闭码 `4001` 断开，
+不再有资格持有的控制权当场收回并停车。令牌有效期 12 小时（`expires_in`，秒）。
 
 | 方法 | 路径 | 说明 | 权限 |
 |---|---|---|---|
@@ -106,7 +107,7 @@
 | POST | /me/tokens | `{name, ttl_days?}` → `{id, name, token, ttl_days}`，**token 只返回这一次**；用法同登录令牌 |
 | DELETE | /me/tokens/{id} | 吊销 |
 | POST | /me/2fa/enable | → `{secret, otpauth_url}`（扫码绑定验证器 App）；已开启 409 |
-| POST | /me/2fa/verify | `{code}` → 204，验证通过后正式开启 |
+| POST | /me/2fa/verify | `{code}` → 204，验证通过后正式开启。每个验证码只能用一次 |
 | POST | /me/2fa/disable | `{code}` → 204 |
 | GET / PUT | /me/preferences | 前端 `Preferences` 整个对象，服务端不解析，按账户同步；`two_factor` 以服务端为准（读时覆盖、写时忽略） |
 | POST | /me/push-tokens | `{platform: "apns" \| "fcm", token}` → 204（登记；服务端发送尚未接入） |
@@ -134,7 +135,7 @@ Member = {
 
 | 方法 | 路径 | 说明 | 权限 |
 |---|---|---|---|
-| GET | /members | `Member[]` | 登录 |
+| GET | /members | `Member[]`。使用者 / 观察者看不到别人的授权、到期与二次验证状态；没有任何设备权限的账号只能看到自己 | 登录 |
 | GET | /members/{id} | `Member` | 登录 |
 | POST | /members | `{handle, name, role, password?, color?, expires_at?, video_only?, guest_link?, device_ids?}` → 201 `{member, invite_url, invite_expires_at}`。不传 `password` 时生成邀请链接（推荐），传了则直接激活、`invite_url` 为 null | 管理员 |
 | POST | /members/{id}/invite | 重新生成邀请链接（旧链接作废）→ `{invite_url, invite_expires_at}`；已激活 409 | 管理员 |
@@ -166,16 +167,21 @@ Member = {
 | GET | /devices?status=&group_id=&q= | 设备列表（按可见范围过滤），`DeviceView[]` |
 | POST | /devices | 注册设备（管理员）`{id, name, code, model, kind, sn?, group_id?, owner_id?, location?}` → `{device, token}`，**token 只返回这一次** |
 | GET / PATCH / DELETE | /devices/{id} | PATCH: `{name?, group_id?, location?, owner_id?, meta?}` |
-| POST | /devices/{id}/token | 轮换机器人接入令牌（管理员） |
+| POST | /devices/{id}/token | 轮换机器人接入令牌（管理员）；用旧令牌的连接立即断开 |
 | GET | /devices/{id}/telemetry/latest | 最新一帧遥测（形状同 WS `telemetry`） |
 | GET | /devices/{id}/telemetry?from=&to=&limit= | 1 Hz 抽样历史（默认最近 1 小时）→ `{"samples": [...]}`，见下 |
 | GET | /devices/{id}/sensors | 传感器描述（机器人 hello 上报），见下 |
 | GET | /devices/{id}/events?limit=20 | 最近事件 `[{at, text, tone}]`，增量走 WS `device_event` |
 | POST | /devices/{id}/commands | `{command, wait?=true}` → `CommandResult` |
 | GET | /devices/{id}/commands?limit= | 指令日志（含被拒绝的指令），见下 |
-| POST | /devices/{id}/estop | `{active: bool}` 单机急停 / 解除 → `{estop, delivered}`（离线也会记录，设备上线时生效） |
+| POST | /devices/{id}/estop | `{active: bool}` 单机急停 / 解除 → `{estop, delivered, confirmed, message}`，见下 |
 | GET | /device-groups | `[{id, name, tone, sort}]`，`tone` 取 `online · busy · warning · action · critical · neutral` |
 | POST / PATCH / DELETE | /device-groups(/{id}) | `{id?, name, tone?, sort?}`（管理员 / 设备管理者）；变化推送 `changed: device_groups` |
+
+单机急停：能看到设备的人都可以触发，解除需要对该设备的控制权限（`release_needs_manager` 时要管理者）。
+离线也会记录，设备上线时生效。`delivered` = 已发到设备，**`confirmed` = 机器人确认已执行**；
+`confirmed: false` 时不能显示成「已停下」。急停状态写入数据库，服务重启后仍然有效；机器人本地触发的急停会同步上来，
+`estop_by` 为「设备」。
 
 `DeviceView`（数据库字段 + 实时状态）：
 
@@ -196,10 +202,13 @@ Member = {
   "max_motor_temp": 46.0,   // 离线 null
   "uptime_secs": 11520,     // 离线 null
   "estop": false,           // 单机急停中（全局急停时也为 true）
+  "estop_by": null,         // 触发急停的人；设备本地触发时为「设备」
   "user_id": "…",           // 当前持有控制权的成员（lease.holder_kind == user 时），否则 null
   "lease": Lease | null     // 形状见「控制权」，含 queue
 }
 ```
+
+「仅视频」账号（`video_only`）读取遥测、录制和设备日志返回 403。
 
 遥测历史 `samples[]`：`{ts, battery, max_motor_temp, latency_ms, voltage, current, pitch, roll, vx, extra}`，按时间升序。
 
@@ -224,6 +233,10 @@ Member = {
 {"kind": "estop"} / {"kind": "release_estop"}
 {"kind": "action", "name": "heart", "params": {}}  // name 取自 meta.skills；参数校验由机器人端技能完成
 ```
+
+停止类指令（`stop`、`estop`、`set_mode: damp`、技能 `stop` / `stop_move` / `damp`）走优先通道：排在它前面、还没发给机器人的
+运动指令全部作废（对应请求以 `robot_error`「已被停止指令取消」返回），正在执行的任务转为 `paused`，时间轴播放中止。
+`stop` 和 `estop` 只要能看到设备就可以发；其余指令都需要 `HoldLease` 权限。
 
 `CommandResult`：`{cmd_id, ok, error, message, latency_ms}`。`ok: false` 时 `error` 为 `robot_error`（机器人执行失败，
 `message` 是机器人给的原因）。被服务端拒绝的指令直接返回 HTTP 错误（403 / 423 / 503 / 504）。
@@ -269,6 +282,9 @@ Lease = {
 - 批准、拒绝、转交：持有者、设备管理者、平台管理员（否则 403）；申请已处理过 409「该申请已处理」。
 - 强制收回：只有设备管理者、平台管理员（403）。
 - 联调会话持有的设备不能转交 / 批准给别人：409 并带 `device_ids`，message 如「Echo 正在联调会话中，请先结束会话或把它移出会话」。
+- 转交、批准、释放、强制收回之后，服务端都会先让设备停下。
+- 转给任务（`kind: task`）时任务随即开始运行。
+- `renew` 只延长期限，**不算操作**：空闲计时只由实际指令重置。
 - 租约到期、空闲释放、断线停止 / 释放的时间来自 `/safety` 的 policies（见「安全策略」），这些自动动作都写设备事件、审计，并给原持有者推 `notice`。
 
 ### 多机联调（Fleet.dc.html）
@@ -325,19 +341,25 @@ Receipt = {"label": "同步站立", "sent_at": "…", "schedule_offset_ms": 200,
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | /safety | `{global_estop, estop_by, estop_at, last_drill_at, active_zones, policies}`；`estop_by` 是显示名，未急停时为 null |
+| GET | /safety | `{global_estop, estop_by, estop_at, last_drill_at, active_zones, zones_unsupported, policies, ineffective_policies}`；`estop_by` 是显示名，未急停时为 null；另两项见下 |
 | PATCH | /safety/policies | 局部更新策略字段（未知字段、非法取值 400）；管理员 / 设备管理者 |
-| POST | /safety/estop | `{active}` 全局急停（任何人可触发；`release_needs_manager` 时非管理者解除 403「需要管理者解除」） |
+| POST | /safety/estop | `{active}` 全局急停 / 解除 → `{global_estop, confirmed[], unconfirmed[], still_stopped[]}`。对至少一台设备有权限的人都可触发；解除总是需要管理者（403「需要管理者解除」） |
 | POST | /safety/drill | 急停演练（管理员 / 设备管理者）→ `{at, responses: [{device_id, ok, ms, error, message}]}`；设备不会真的停机，完成后更新 `last_drill_at` |
 | GET / POST | /zones?map_id= | `{map_id, name, zone_type, polygon: [[x,y],…], rule?, scope?, schedule?, action?, enabled?}` |
 | PATCH / DELETE | /zones/{id} | 变化推送 `changed: zones` |
+
+- `confirmed` / `unconfirmed`：机器人确认 / 没有确认的设备 id。没有确认的（离线、超时）**不能当作已停下**，界面必须列出来。
+- `still_stopped`：解除全局急停后仍处于单机急停的设备。
+- `zones_unsupported`：在线但不上报地图位置的设备（目前的 Go2），围栏对它们不生效。
+- `ineffective_policies`：能保存、但还没有执行逻辑的策略字段名，界面要标明未生效。
+- 策略变化立即以 `policy` 消息下发给在线设备，不需要重连。
 
 围栏的 `rule` / `scope` / `schedule` / `action` 都是**显示文本**（如「限速 0.3 m/s」「全部设备」「全天」「停止并告警」），
 `scope` 默认「全部设备」、`schedule` 默认「全天」。`polygon` 用地图坐标系（米，见「约定」）。
 
 **服务端执行**（按遥测 `pose` + `map_id`）：
 - `ban` 禁入区 / `wall` 虚拟墙：**进入时**停止设备，写设备事件，生成 warning 告警（`metric: geofence`，标题如「进入禁入区「配电室」」）。
-  之后仍可操控把设备开出来，离开时记一条事件。
+  之后摇杆要先回中，再以不超过 0.3 m/s 的速度开出来；导航、技能等自动动作在离开前被拒绝。离开时记一条事件。
 - `whitelist` 允许区：该地图上有适用的允许区、设备却不在任何一个里面时，同样停止并告警（「离开允许区…」）。
 - `slow` 限速区：在区内时运动指令的速度上限取 `rule` 里的第一个数字（m/s，缺省 0.3），与策略 `speed_limit` 取小。
 - 适用范围：`scope` 为空或含「全部」时所有设备，否则文本中出现设备的 id / 名称 / 编号才适用；
@@ -348,7 +370,7 @@ Receipt = {"label": "同步站立", "sent_at": "…", "schedule_offset_ms": 200,
 
 ```json
 {"auto_dock": true, "dock_threshold": 20,
- "heartbeat_timeout_ms": 1500, "lost_link_action": "stop|down|dock",
+ "heartbeat_timeout_ms": 1500,   // 最小 1000 "lost_link_action": "stop|down|dock",
  "lease_expiry_action": "stop_release|stop_only",
  "speed_limit": 1.5, "max_yaw_rate": 2.0, "stop_near_people": true, "min_distance": 0.8,
  "fall_detection": true, "collision_detection": true, "cliff_detection": true,
@@ -360,7 +382,7 @@ Receipt = {"label": "同步站立", "sent_at": "…", "schedule_offset_ms": 200,
 - `lost_link_action`：机器人与服务器断联后的动作（下发给机器人执行；`dock` 暂按 `stop` 处理）。
 - `lease_expiry_action`：`stop_release` 到期停止并释放；`stop_only` 到期只停车，持有者可续回，其他人也可直接申请。
 - `idle_release_secs`：持有者多久没有任何操作（指令 / 续约）自动释放，0 表示不释放。
-- `release_needs_manager` 为 true 时，非管理者解除急停 403「需要管理者解除」。
+- `release_needs_manager` 为 true 时，非管理者解除**单机**急停 403「需要管理者解除」；全局急停始终要管理者解除。
 
 ### 告警（Alerts.dc.html）
 
@@ -372,7 +394,7 @@ Alert = {
   "location": "C 区 · 仓库",            // 触发时设备的位置
   "assignee_id": "… | null",           // 处理人
   "silenced_until": "… | null",
-  "recording_id": null,                // 自动录制，尚未实现
+  "recording_id": "… | null",          // 自动录制（前后 60 秒）
   "created_at": "…", "updated_at": "…", "closed_at": "… | null"
 }
 AlertEvent = {"id": 1, "alert_id": "…", "at": "…", "tone": "critical|warning|neutral|info", "level": "…",
@@ -450,7 +472,7 @@ ScheduleEntry = {"id": 1, "device_id": "robot-01", "start": "…", "end": "…",
 | GET / POST | /missions | 新建只需 `{name, map_id}`，其余默认 |
 | GET / PATCH / DELETE | /missions/{id} | 运行 / 暂停 `{state}`；替换全部点位 `{waypoints}`；`{assignee, schedule, loop, completed}` |
 | GET | /schedule?date=YYYY-MM-DD | 当天的排期 `ScheduleEntry[]`；日期按排期时区（`SCHEDULE_TZ_OFFSET_MINUTES`，默认北京时间），缺省今天 |
-| POST / DELETE | /schedule(/{id}) | 手动加 / 删排期（自动生成的排期也可以删，任务修改后会重新生成） |
+| POST / DELETE | /schedule(/{id}) | 手动加 / 删排期。删除自动生成的一次运行 = 取消这一次，不影响其他天 |
 
 - 设备位置不放在地图里：用遥测的 `pose` + `map_id`（同一坐标系）。
 - 变化推送 `changed: maps` / `missions` / `schedule`。
@@ -459,17 +481,19 @@ ScheduleEntry = {"id": 1, "device_id": "robot-01", "start": "…", "end": "…",
 - **排期**：`schedule` 仍是给人看的字符串，服务端能识别「每天 / 工作日 / 周末 / 每周一、三、五 / 星期日」加若干 `HH:MM`
   （如「每天 09:00、14:00」「工作日 08:30」），时刻按排期时区解释。到点时 `scheduled` 的任务自动变成 `running`；
   `paused` 的任务不会被触发。识别不出时刻的任务只能手动运行（`PATCH {state: "running"}`）。
-  当天还没开始的运行会自动出现在 `GET /schedule` 里（`kind: run`），任务改动后重新生成。
-- **执行**：选设备（`assignee.device_id` 在线且未急停，否则 `backup_device_id`；`preset_id` 暂不支持）→ 以任务身份获取
+  今天和明天的运行会自动出现在 `GET /schedule` 里（`kind: run`），任务改动后重新生成。
+- **执行**：选设备（`assignee.device_id` 在线且未急停，否则 `backup_device_id`；`preset_id` 暂不支持）→ 确认它支持 `navigate_to` → 以任务身份获取
   控制权（`lease.holder_kind = task`）→ 从第 `completed` 个点位开始，逐点下发
   `{"kind":"action","name":"navigate_to","params":{"map_id","x","y","yaw"}}`，机器人**到达后**回执（单点超时
   `MISSION_STEP_TIMEOUT_SECS`，默认 600 s）→ 执行该点带 `skill` 的动作 → 停留 `stay_secs` → `completed + 1`，推 `changed: missions`。
-- 到达失败按 `retries` 重试，仍失败就跳过该点，并生成 warning 告警（`metric: mission_waypoint_failed`）。
+- 到达失败按 `retries` 重试，仍失败就跳过该点，并生成 warning 告警（`metric: mission_waypoint_failed`）；连续 3 个点失败则暂停任务。
 - 一轮结束：`loop = true` 从头再来；否则回到 `scheduled`、`completed = 0`。
 - **停止**：`PATCH {state: "paused" | "scheduled"}` 或删除任务时立即停止设备并释放控制权，`completed` 保留（暂停后再运行会从断点继续）。
   急停、设备掉线、控制权被收回 / 被占用、没有可用设备时，任务自动变为 `paused`，设备事件和审计里写明原因，并给任务创建者发 `notice`。
 - 服务重启后，`running` 的任务从 `completed` 处继续。
-- 机器人适配器需要提供 `navigate_to` 技能。设备缺少该技能时，执行失败后会重试，再跳过并告警。
+- 机器人适配器需要提供 `navigate_to` 技能。设备没有上报该技能时任务直接暂停并写明原因。
+- 给设备发任何停止指令也会让正在执行的任务暂停。
+- 新建和修改任务时，主设备和备用设备都必须是操作者有权管理的设备。
 
 ### 录制与回放（Replay.dc.html）
 
@@ -489,14 +513,16 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["robot
 | GET | /recordings?tag=&device_id=&limit= | `Recording[]`，新的在前 |
 | POST | /recordings | 手动标记一段 `{name, device_ids, start, end, tags?, map_id?}` |
 | GET / DELETE | /recordings/{id} | |
-| GET | /recordings/{id}/samples | 等分 120 点：`{chart_title, device_id, temperature[], velocity[], trajectory: [[x,y]], cloud: []}`（无数据的点为 null） |
+| GET | /recordings/{id}/samples | 等分 120 点：`{chart_title, device_id, temperature[], velocity[], trajectory: [[x,y]\|null], cloud: []}`：三个数组都与时间轴对齐，无数据的点为 null |
 | POST | /recordings/{id}/clip | `{from_ms, to_ms, name?}` → `{id}` |
 | POST | /recordings/{id}/export | `{format?: "mcap" \| "rosbag"}`（可不带 body，缺省 mcap）→ `{url, filename, expires_at}`；rosbag → 501 |
 | GET | /recordings/{id}/download?token= | 下载 MCAP（`export` 返回的 `url`，相对服务器地址；15 分钟有效，**不需要** Authorization 头）；链接无效或过期 403 |
 | GET | /recordings/storage | `{used_bytes, total_bytes: null, retention_days, auto_rules}` |
 
+- 多设备录制需要对其中**每一台**都有权限才能看到。
+- 单次最多导出 24 小时（多台设备累加），更长的先剪辑，否则 400。
 - 自动录制：告警触发时录前后 60 秒（`alert.recording_id`），联调会话结束时录整段。
-- 遥测、指令日志、设备日志、设备事件保留 `retention_days`（默认 30 天），每小时清理一次。
+- 遥测、指令日志、设备日志、设备事件保留 `retention_days`（默认 30 天），每小时清理一次；手动录制和剪辑引用的那部分遥测、指令不会被清理。
 - 分享链接由前端生成 `uniconsole://replay/{id}?t=<秒>`。变化推送 `changed: recordings`。
 - **MCAP 导出**（Foxglove Studio 可直接打开）：每个 topic 一个 JSON 通道，时间戳为纳秒——
   `/{device_id}/telemetry`（遥测完整报文，1 Hz）、`/{device_id}/commands`（`{actor, command, ok, error}`）、
@@ -512,7 +538,7 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["robot
 | POST | /devices/{id}/rollback · /reboot · /terminal | → **501** |
 | POST | /diagnostics | `{device_ids}`（1–50 台，需要「固件升级与远程终端」权限）→ `{url, filename, expires_at}`：服务端诊断包的签名下载链接 |
 | GET | /diagnostics/download?devices=&token= | 下载诊断包 JSON（15 分钟有效，不需要 Authorization 头）：每台设备的设备信息、控制权、实时状态与最新遥测、最近 500 条日志、200 条事件、24 小时指令、7 天告警、1 小时遥测摘要，以及安全策略 |
-| GET | /battery-health | `[{device_id, cycles: null, monthly: []}]`（机器人端尚未上报电池数据） |
+| GET | /battery-health | `[{device_id, cycles, monthly: []}]`：`cycles` 来自遥测 `extra.battery_cycles`，没有上报为 null；满充容量 `monthly` 尚无来源 |
 | GET | /logs?device_id=&level=info\|warn\|error&limit= | `[{at, level, device_id, message}]`，来自机器人上报的事件 |
 | GET / PUT | /maintenance-window | `{start_min, end_min}` 距零点的分钟数，可跨零点（默认 23:00–03:00） |
 
@@ -580,6 +606,7 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["robot
 {"type": "unsubscribe", "device_ids": ["robot-01"]}
 {"type": "move", "device_id": "robot-01", "vx": 0.6, "vy": 0, "wz": -0.15}
 {"type": "stop", "device_id": "robot-01"}
+{"type": "estop", "device_id": "robot-01"}   // 触发急停，device_id 为 null = 全局；处理完回 estop_result。解除只能走 REST
 {"type": "pointcloud", "device_id": "robot-01", "enable": true}   // 开关点云二进制流（默认关）
 {"type": "ping", "nonce": 1}
 {"type": "webrtc_offer", "device_id": "robot-01", "session_id": "<前端生成的 UUID>", "sdp": "…", "streams": ["mast"]}
@@ -593,6 +620,10 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["robot
 **断线保护**：WebSocket 断开时，服务器立即对该连接驱动过的设备补发停止；该成员**所有**连接都断开后，
 `disconnect_stop_secs`（默认 3 s）后停止其控制的全部设备，`disconnect_release_secs`（默认 60 s）后仍未重连则释放其控制权。
 重连后要重新 `subscribe`，并重新拉一次各列表。
+
+**关闭码 4001**：会话失效或权限变化。用 `GET /auth/me` 确认：401 就回登录页，否则按新权限重连。
+
+`error` 只说明**那一条**上行消息失败，不影响连接和其他功能；`request` 是出错的消息类型。
 
 **下行**（`type` 区分；带 `device_id` 的事件按订阅过滤，急停 / 全局事件全部推送）
 
@@ -617,7 +648,10 @@ Recording = {"id": "uuid", "name": "Charlie 电机过热", "device_ids": ["robot
 {"type": "webrtc_answer", "device_id": "…", "session_id": "…", "sdp": "…"}       // 视频信令只发给发起该 session 的那条连接
 {"type": "webrtc_ice", "device_id": "…", "session_id": "…", "candidate": {…}}
 {"type": "webrtc_close", "device_id": "…", "session_id": "…", "reason": "设备离线 | 机器人端尚未接入视频 | null"}
-{"type": "error", "code": "forbidden", "message": "你没有该设备的控制权（只读）"}   // 上行消息失败，code 同 REST
+{"type": "estop_result", "device_id": null, "confirmed": ["robot-01"], "unconfirmed": ["robot-02"]}
+{"type": "resync"}   // 有事件被丢弃：重新拉取各列表
+{"type": "error", "code": "forbidden", "message": "你没有该设备的控制权（只读）",
+ "request": "move", "device_id": "robot-01", "session_id": null}   // 上行消息失败，code 同 REST；后三项可能缺省
 ```
 
 **点云二进制帧**（`pointcloud` 开启后，约 5–10 Hz）：
@@ -655,21 +689,26 @@ WebSocket 写出与消息接收独立：可靠事件优先，点云只保留一�
 机器人**主动外连**服务器（适配 NAT / 4G），指令经同一连接下发。
 
 ```
-robot → hello {protocol, model, firmware, sn, ip, capabilities[], skills[{name, description, tags, motion}], sensors?}
+robot → hello {protocol, model, firmware, sn, ip, capabilities[], skills[{name, description, tags, motion}], sensors?,
+               estop?, estop_source?}   // 连接时是否锁在急停里，来源 server / local_api / remote …
 server → welcome {protocol, server_time, estop, telemetry_hz, max_speed_mps, max_yaw_rate,
                   lost_link_action, heartbeat_timeout_ms}
+server → policy {max_speed_mps, max_yaw_rate, lost_link_action, heartbeat_timeout_ms}   // 策略或限速区变化时
 robot → state {status, location, task}
 robot → telemetry {...}           // telemetry_hz，默认 10 Hz
-server → ping {nonce}  ◀▶  robot → pong {nonce}     // 每秒，用于测延迟
+server → ping {nonce}  ◀▶  robot → pong {nonce}     // 间隔 = heartbeat_timeout_ms / 3，测延迟并兼作心跳
 server → command {cmd_id, command}
 robot → ack {cmd_id, ok, error}   // move 成功不回执
-robot → event {level, code, message}   // level=critical/warning 自动生成告警；code=estop 同步急停
+robot → event {level, code, message}   // level=critical/warning 自动生成告警；code=estop / estop_released 同步急停，stop_failed = 停止没有被硬件执行
 robot → <binary> [ts i64 LE][N × (f32 x, f32 y) LE]   // 点云二维投影，服务器加上设备 id 转发给订阅的前端
 server → webrtc_offer {session_id, sdp, streams[], ice_servers[]}  ◀▶  robot → webrtc_answer {session_id, sdp}
 server → webrtc_ice {session_id, candidate}                        ◀▶  robot → webrtc_ice {session_id, candidate}
 server → webrtc_close {session_id}                                 ◀▶  robot → webrtc_close {session_id, reason?}
 server → zones {zones: [{id, map_id, name, zone_type, polygon, speed_limit_mps}]}   // 连接时和围栏变化时；机器人端目前只保存
 ```
+
+**急停对账**：`welcome.estop: true` 时机器人必须保持停止；`false` **不代表解锁**，解除只通过 `release_estop` 指令。
+机器人本地触发的急停由 `hello.estop` 或 `estop` 事件同步给服务器；断线期间解除的急停，服务器在重连后补发 `release_estop`。
 
 急停指令 `{"kind":"estop","drill":true}` 是**演练**：机器人走一遍急停链路并回执，但不驱动硬件、不进入急停状态。
 

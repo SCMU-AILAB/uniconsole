@@ -202,7 +202,7 @@ pub async fn diagnostics_download(
         let mut report = report;
         report["live"] = json!({
             "online": st.hub.is_online(id),
-            "estop": st.hub.is_device_estopped(id),
+            "estop": st.estop.is_active(id),
             "latency_ms": live.latency_ms,
             "telemetry": live.telemetry,
         });
@@ -211,7 +211,7 @@ pub async fn diagnostics_download(
     let body = json!({
         "generated_at": Utc::now(),
         "server_version": env!("CARGO_PKG_VERSION"),
-        "global_estop": st.safety.is_global_estop(),
+        "global_estop": st.estop.is_global(),
         "policies": st.safety.policies(),
         "devices": devices,
     });
@@ -222,7 +222,7 @@ pub async fn diagnostics_download(
     )
 }
 
-/// GET /battery-health：机器人端尚未上报电池循环次数 / 满充容量，返回空数据
+/// GET /battery-health：循环次数取最新遥测的 `extra.battery_cycles`；满充容量机器人端尚未上报
 pub async fn battery_health(
     State(st): State<AppState>,
     user: AuthUser,
@@ -237,7 +237,14 @@ pub async fn battery_health(
     .await?;
     Ok(Json(
         ids.into_iter()
-            .map(|d| json!({ "device_id": d, "cycles": null, "monthly": [] }))
+            .map(|d| {
+                let cycles = st
+                    .hub
+                    .live(&d)
+                    .telemetry
+                    .and_then(|t| t.extra.get("battery_cycles").and_then(Value::as_u64));
+                json!({ "device_id": d, "cycles": cycles, "monthly": [] })
+            })
             .collect(),
     ))
 }
@@ -256,7 +263,7 @@ pub async fn logs(
     user: AuthUser,
     Query(q): Query<LogQuery>,
 ) -> AppResult<Json<Vec<DeviceLog>>> {
-    user.require(Perm::ViewDevice)?;
+    user.require_sensor_data()?;
     if let Some(d) = &q.device_id {
         access::require_device(&st.db, &user, Perm::ViewDevice, d).await?;
     }

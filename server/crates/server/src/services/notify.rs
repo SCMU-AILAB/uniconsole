@@ -74,6 +74,9 @@ pub fn validate_channels(v: &Value) -> Result<(), String> {
                 if !(url.starts_with("https://") || url.starts_with("http://")) {
                     return Err(format!("渠道「{name}」需要 http(s) 开头的 url"));
                 }
+                if !allowed_host(url) {
+                    return Err(format!("渠道「{name}」的 url 不能指向本机或链路本地地址"));
+                }
                 let format = c["format"].as_str().unwrap_or("json");
                 if !WEBHOOK_FORMATS.contains(&format) {
                     return Err(format!(
@@ -90,6 +93,69 @@ pub fn validate_channels(v: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 不允许 webhook 指向服务器自己和云主机元数据地址（169.254.169.254）。
+/// 局域网地址允许：内网部署的通知服务是正常用法
+fn allowed_host(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']).to_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            !(ip.is_loopback() || ip.is_link_local() || ip.is_unspecified())
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            !(ip.is_loopback() || ip.is_unspecified() || ip.is_unicast_link_local())
+        }
+        Err(_) => true,
+    }
+}
+
+/// 群机器人出错时仍返回 HTTP 200，错误码在响应体里
+fn body_error(format: &str, body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    let (code, msg) = match format {
+        "feishu" => (&v["code"], &v["msg"]),
+        "dingtalk" | "wecom" => (&v["errcode"], &v["errmsg"]),
+        _ => return None,
+    };
+    let code = code.as_i64().filter(|c| *c != 0)?;
+    Some(format!("{code} {}", msg.as_str().unwrap_or_default()))
+}
+
+/// 发送一次；`Err((说明, 是否值得重试))`
+async fn post_webhook(
+    st: &AppState,
+    url: &str,
+    format: &str,
+    body: &Value,
+) -> Result<(), (String, bool)> {
+    let r = st
+        .http
+        .post(url)
+        .timeout(Duration::from_secs(10))
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| ("无法连接".to_owned(), true))?;
+    let status = r.status();
+    if !status.is_success() {
+        let retry = status.is_server_error() || status.as_u16() == 429;
+        return Err((format!("HTTP {}", status.as_u16()), retry));
+    }
+    let text = r.text().await.unwrap_or_default();
+    match body_error(format, &text) {
+        Some(e) => Err((e, false)),
+        None => Ok(()),
+    }
 }
 
 /// webhook 地址里通常带密钥：非管理员只看到协议和主机
@@ -168,20 +234,21 @@ async fn send_webhooks(st: &AppState, alert: &Alert, text: &str) {
         let Some(url) = c["url"].as_str() else {
             continue;
         };
-        let body = webhook_body(c["format"].as_str().unwrap_or("json"), text, &payload);
-        let res = st
-            .http
-            .post(url)
-            .timeout(Duration::from_secs(10))
-            .json(&body)
-            .send()
-            .await;
-        let msg = match res {
-            Ok(r) if r.status().is_success() => format!("已通过「{name}」通知"),
-            Ok(r) => format!("通过「{name}」通知失败：HTTP {}", r.status().as_u16()),
-            Err(e) => {
-                tracing::warn!(error = %e, channel = name, "告警 webhook 发送失败");
-                format!("通过「{name}」通知失败：无法连接")
+        let format = c["format"].as_str().unwrap_or("json");
+        let body = webhook_body(format, text, &payload);
+        let mut result = post_webhook(st, url, format, &body).await;
+        for delay in [2, 10] {
+            if !matches!(result, Err((_, true))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            result = post_webhook(st, url, format, &body).await;
+        }
+        let msg = match result {
+            Ok(()) => format!("已通过「{name}」通知"),
+            Err((why, _)) => {
+                tracing::warn!(channel = name, why, "告警 webhook 发送失败");
+                format!("通过「{name}」通知失败：{why}")
             }
         };
         let _ = add_event(&st.db, alert.id, "neutral", &msg, None).await;
@@ -328,6 +395,30 @@ mod tests {
             validate_channels(&json!([{"name": "x", "min_severity": "info", "kind": "sms"}]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn webhook_hosts() {
+        for bad in [
+            "http://localhost:8080/x",
+            "http://127.0.0.1/x",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/x",
+            "http://[::ffff:127.0.0.1]/x",
+            "http://0.0.0.0/x",
+        ] {
+            assert!(!allowed_host(bad), "{bad}");
+        }
+        assert!(allowed_host("https://open.feishu.cn/hook"));
+        assert!(allowed_host("http://10.0.0.5/hook"));
+    }
+
+    #[test]
+    fn errors_inside_http_200() {
+        assert!(body_error("feishu", r#"{"code":19001,"msg":"token invalid"}"#).is_some());
+        assert!(body_error("feishu", r#"{"code":0}"#).is_none());
+        assert!(body_error("wecom", r#"{"errcode":93000,"errmsg":"x"}"#).is_some());
+        assert!(body_error("json", "whatever").is_none());
     }
 
     #[test]

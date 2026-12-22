@@ -184,7 +184,7 @@ pub fn router(state: AppState) -> Router {
             "/maintenance-window",
             get(maintenance::get_window).put(maintenance::put_window),
         )
-        // 已规划、尚未实现（501）：智能体、对讲播报、视频信令
+        // 智能体（没有配置 AGENT_URL 时 501）、对讲播报、视频信令
         .route("/agent/{*rest}", axum::routing::any(agent::proxy))
         .route("/internal/agent/events", post(agent::push_event))
         .route("/intercom/targets", get(intercom::list_targets))
@@ -244,6 +244,6 @@ async fn system_info(State(st): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL_VERSION,
         "online_devices": st.hub.online_ids().len(),
-        "global_estop": st.safety.is_global_estop(),
+        "global_estop": st.estop.is_global(),
     }))
 }

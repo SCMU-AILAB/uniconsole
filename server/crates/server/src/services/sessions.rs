@@ -101,10 +101,20 @@ const MAX_FAILURES: u32 = 5;
 const LOCKOUT: Duration = Duration::from_secs(60);
 const WINDOW: Duration = Duration::from_secs(15 * 60);
 
-/// 按「账号 + IP」计数：15 分钟内连续失败 5 次后锁定 60 秒
+/// 同一 IP 一分钟内最多尝试登录的次数（不论账号），限制撞库
+const MAX_PER_IP: u32 = 30;
+const IP_WINDOW: Duration = Duration::from_secs(60);
+
+/// 按「账号 + IP」计数：15 分钟内连续失败 5 次后锁定 60 秒。
+///
+/// 计数在校验密码**之前**加一（[`Self::attempt`]），成功后清零：
+/// 并发发起的一批请求也只有前 5 个能真正校验密码
 #[derive(Default)]
 pub struct LoginLimiter {
-    failures: DashMap<String, (u32, Instant)>,
+    attempts: DashMap<String, (u32, Instant)>,
+    by_ip: DashMap<String, (u32, Instant)>,
+    /// 成员 → 用过的最大 TOTP 时间步，防止同一个验证码被重放
+    totp_steps: DashMap<Uuid, i64>,
 }
 
 impl LoginLimiter {
@@ -112,36 +122,61 @@ impl LoginLimiter {
         format!("{}|{ip}", handle.to_lowercase())
     }
 
-    pub fn check(&self, key: &str) -> AppResult<()> {
-        if let Some(e) = self.failures.get(key) {
-            let (count, last) = *e;
-            if count >= MAX_FAILURES && last.elapsed() < LOCKOUT {
-                let wait = (LOCKOUT - last.elapsed()).as_secs().max(1);
-                return Err(AppError::TooManyRequests(format!(
-                    "登录失败次数过多，请 {wait} 秒后再试"
-                )));
-            }
+    /// 登记一次尝试；超过上限返回 429
+    pub fn attempt(&self, key: &str) -> AppResult<()> {
+        if self.attempts.len() > 10_000 {
+            self.attempts.retain(|_, (_, t)| t.elapsed() < WINDOW);
         }
+        let mut e = self
+            .attempts
+            .entry(key.to_owned())
+            .or_insert((0, Instant::now()));
+        let (count, last) = *e;
+        if count >= MAX_FAILURES && last.elapsed() < LOCKOUT {
+            let wait = (LOCKOUT - last.elapsed()).as_secs().max(1);
+            return Err(AppError::TooManyRequests(format!(
+                "失败次数过多，请 {wait} 秒后再试"
+            )));
+        }
+        let expired = last.elapsed() > WINDOW || count >= MAX_FAILURES;
+        *e = (if expired { 1 } else { count + 1 }, Instant::now());
         Ok(())
     }
 
-    pub fn fail(&self, key: &str) {
-        if self.failures.len() > 10_000 {
-            self.failures.retain(|_, (_, t)| t.elapsed() < WINDOW);
+    /// 登记该 IP 的一次登录请求；超过上限返回 429
+    pub fn attempt_ip(&self, ip: &str) -> AppResult<()> {
+        if self.by_ip.len() > 10_000 {
+            self.by_ip.retain(|_, (_, t)| t.elapsed() < IP_WINDOW);
         }
         let mut e = self
-            .failures
-            .entry(key.to_owned())
+            .by_ip
+            .entry(ip.to_owned())
             .or_insert((0, Instant::now()));
-        if e.1.elapsed() > WINDOW || (e.0 >= MAX_FAILURES && e.1.elapsed() >= LOCKOUT) {
-            e.0 = 0;
+        if e.1.elapsed() >= IP_WINDOW {
+            *e = (0, Instant::now());
+        }
+        if e.0 >= MAX_PER_IP {
+            return Err(AppError::TooManyRequests("登录过于频繁，请稍后再试".into()));
         }
         e.0 += 1;
-        e.1 = Instant::now();
+        Ok(())
     }
 
     pub fn reset(&self, key: &str) {
-        self.failures.remove(key);
+        self.attempts.remove(key);
+    }
+
+    /// 校验 TOTP；通过后该验证码（及更早的）作废
+    pub fn verify_totp(&self, member: Uuid, secret: &str, code: &str) -> bool {
+        let Some(step) = auth::totp::matching_step(secret, code, Utc::now().timestamp()) else {
+            return false;
+        };
+        let mut used = self.totp_steps.entry(member).or_insert(0);
+        let fresh = step > *used;
+        if fresh {
+            *used = step;
+        }
+        fresh
     }
 }
 
@@ -150,18 +185,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn locks_after_five_failures() {
+    fn locks_after_five_attempts() {
         let l = LoginLimiter::default();
         let k = LoginLimiter::key("Kanade", "1.2.3.4");
-        for _ in 0..4 {
-            l.fail(&k);
-            assert!(l.check(&k).is_ok());
+        for _ in 0..5 {
+            assert!(l.attempt(&k).is_ok());
         }
-        l.fail(&k);
-        assert!(matches!(l.check(&k), Err(AppError::TooManyRequests(_))));
+        assert!(matches!(l.attempt(&k), Err(AppError::TooManyRequests(_))));
+        assert!(l.attempt(&LoginLimiter::key("Kanade", "5.6.7.8")).is_ok());
         l.reset(&k);
-        assert!(l.check(&k).is_ok());
+        assert!(l.attempt(&k).is_ok());
         assert_eq!(k, "kanade|1.2.3.4");
+    }
+
+    #[test]
+    fn ip_wide_limit() {
+        let l = LoginLimiter::default();
+        for _ in 0..MAX_PER_IP {
+            assert!(l.attempt_ip("1.2.3.4").is_ok());
+        }
+        assert!(l.attempt_ip("1.2.3.4").is_err());
+        assert!(l.attempt_ip("5.6.7.8").is_ok());
+    }
+
+    #[test]
+    fn totp_code_is_single_use() {
+        let l = LoginLimiter::default();
+        let secret = auth::totp::generate_secret();
+        let code = auth::totp::code_at(&secret, Utc::now().timestamp()).unwrap();
+        assert!(l.verify_totp(Uuid::nil(), &secret, &code));
+        assert!(!l.verify_totp(Uuid::nil(), &secret, &code));
     }
 
     #[test]

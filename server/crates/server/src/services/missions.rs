@@ -1,15 +1,17 @@
 //! 任务调度与执行（Missions.dc.html）。
 //!
-//! - **调度器**：每 15 秒检查一次，`state = scheduled` 且 `schedule` 里的某个时刻刚到的任务改为 `running`。
+//! - **调度器**：每 15 秒检查一次排期表 `schedule_entries`，把到点的 `run` 排期对应的任务改为 `running`。
+//!   手动添加的排期同样会触发；删除某一条自动排期就是跳过那一次。
 //!   `schedule` 仍是给人看的字符串，能识别「每天 / 工作日 / 周末 / 每周一、三」+ 若干 `HH:MM`，
 //!   时间按 `SCHEDULE_TZ_OFFSET_MINUTES`（默认 +480，北京时间）解释。识别不出时刻的任务只能手动运行。
-//! - **今日排期**：按 schedule 自动生成当天的 `run` 排期（`auto = true`），任务修改后重新生成。
+//! - **自动排期**：按 schedule 生成今天和明天的 `run` 排期（`auto = true`），任务修改后重新生成。
 //! - **执行**：选设备（主设备不可用时用备用设备）→ 以任务身份获取控制权 → 逐点下发
 //!   `{"kind":"action","name":"navigate_to","params":{map_id,x,y,yaw}}`，机器人到达后回执 →
 //!   执行点位动作（带 `skill` 的动作）→ 停留 `stay_secs` → 回写 `completed` 并推 `changed: missions`。
-//!   失败按 `retries` 重试，仍失败则跳过该点并生成告警。`loop = true` 时跑完一轮从头开始。
-//! - 暂停 / 删除 / 急停 / 控制权被收回 / 设备掉线：停止执行，任务回到 `paused`（删除除外），释放控制权。
-//! - 服务重启后，`running` 状态的任务从 `completed` 处继续。
+//!   失败按 `retries` 重试，仍失败则跳过该点并生成告警；连续 3 个点到不了就暂停。
+//!   `loop = true` 时跑完一轮从头开始。
+//! - 有人停止设备 / 急停 / 控制权被收回 / 设备掉线超过 60 秒：任务回到 `paused`，释放控制权，要人确认后再运行。
+//! - 服务重启后，`running` 状态的任务等设备重新上线（最多 60 秒）再从 `completed` 处继续。
 
 use std::time::{Duration, Instant};
 
@@ -146,31 +148,6 @@ pub fn parse_schedule(s: &str) -> Option<Schedule> {
     Some(Schedule { days, times })
 }
 
-/// 本地时间 (from, to] 内是否有运行时刻
-pub fn due_between(
-    sched: &Schedule,
-    from: DateTime<FixedOffset>,
-    to: DateTime<FixedOffset>,
-) -> bool {
-    let mut day = from.date_naive();
-    while day <= to.date_naive() {
-        for t in sched.times_on(day) {
-            let Some(at) = from
-                .timezone()
-                .from_local_datetime(&day.and_time(*t))
-                .single()
-            else {
-                continue;
-            };
-            if at > from && at <= to {
-                return true;
-            }
-        }
-        day = day.succ_opt().expect("date overflow");
-    }
-    false
-}
-
 // ───────────────────────── 点位 ─────────────────────────
 
 #[derive(Debug, Clone)]
@@ -229,16 +206,23 @@ fn estimate(m: &Mission) -> chrono::Duration {
 // ───────────────────────── 执行器 ─────────────────────────
 
 /// 停止原因：决定任务最后的状态
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum StopReason {
     /// 成员暂停 / 改回排期：状态已由路由写好
     External,
     /// 任务被删除
     Deleted,
+    /// 有人停止了设备、急停等：任务要改为暂停
+    Interrupted(String),
 }
 
+/// 一次执行。条目保留到收尾（停车、释放控制权）完成才移除，
+/// 所以「暂停后马上再运行」不会出现两个执行器抢同一台设备
 struct Running {
     cancel: watch::Sender<Option<StopReason>>,
+    device: Option<String>,
+    /// 收尾期间又要求运行：收尾完成后重新开始
+    restart: bool,
 }
 
 #[derive(Default)]
@@ -260,30 +244,84 @@ impl MissionRunner {
         }
     }
 
+    fn cancel(r: &Running, reason: StopReason) {
+        r.cancel.send_if_modified(|c| {
+            let first = c.is_none();
+            if first {
+                *c = Some(reason);
+            }
+            first
+        });
+    }
+
     /// 停止执行；`deleted` 表示任务已删除
     pub fn stop(&self, id: Uuid, deleted: bool) {
-        if let Some((_, r)) = self.running.remove(&id) {
-            let _ = r.cancel.send(Some(if deleted {
-                StopReason::Deleted
-            } else {
-                StopReason::External
-            }));
+        if let Some(mut r) = self.running.get_mut(&id) {
+            r.restart = false;
+            Self::cancel(
+                &r,
+                if deleted {
+                    StopReason::Deleted
+                } else {
+                    StopReason::External
+                },
+            );
+        }
+    }
+
+    /// 设备被停止、急停：中断正在它上面执行的任务
+    pub fn interrupt_device(&self, device_id: &str, why: &str) {
+        for r in self.running.iter() {
+            if r.device.as_deref() == Some(device_id) {
+                Self::cancel(&r, StopReason::Interrupted(why.to_owned()));
+            }
+        }
+    }
+
+    pub fn interrupt_all(&self, why: &str) {
+        for r in self.running.iter() {
+            Self::cancel(&r, StopReason::Interrupted(why.to_owned()));
         }
     }
 
     fn start(&self, st: &AppState, id: Uuid) {
         let (tx, rx) = watch::channel(None);
         match self.running.entry(id) {
-            dashmap::Entry::Occupied(_) => return,
+            dashmap::Entry::Occupied(mut e) => {
+                if e.get().cancel.borrow().is_some() {
+                    e.get_mut().restart = true;
+                }
+                return;
+            }
             dashmap::Entry::Vacant(v) => {
-                v.insert(Running { cancel: tx });
+                v.insert(Running {
+                    cancel: tx,
+                    device: None,
+                    restart: false,
+                });
             }
         }
         let st = st.clone();
         tokio::spawn(async move {
             run(&st, id, rx).await;
-            st.missions.running.remove(&id);
+            let restart = st
+                .missions
+                .running
+                .remove(&id)
+                .is_some_and(|(_, r)| r.restart);
+            if restart
+                && let Ok(Some(m)) = load(&st, id).await
+                && m.state == MissionState::Running
+            {
+                st.missions.start(&st, id);
+            }
         });
+    }
+
+    fn set_device(&self, id: Uuid, device: &str) {
+        if let Some(mut r) = self.running.get_mut(&id) {
+            r.device = Some(device.to_owned());
+        }
     }
 }
 
@@ -294,6 +332,15 @@ enum Outcome {
     /// 出错：paused，保留 completed，提示原因
     Failed(String),
     Stopped(StopReason),
+}
+
+impl From<StopReason> for Outcome {
+    fn from(r: StopReason) -> Self {
+        match r {
+            StopReason::Interrupted(why) => Outcome::Failed(why),
+            other => Outcome::Stopped(other),
+        }
+    }
 }
 
 async fn load(st: &AppState, id: Uuid) -> AppResult<Option<Mission>> {
@@ -312,13 +359,13 @@ fn pick_device(st: &AppState, m: &Mission) -> Result<String, String> {
     if m.assignee.get("preset_id").is_some_and(|v| !v.is_null()) {
         return Err("暂不支持由联调预设执行任务，请指定设备".into());
     }
-    let usable = |id: &str| st.hub.is_online(id) && !st.hub.is_device_estopped(id);
+    let usable = |id: &str| st.hub.is_online(id) && !st.estop.is_active(id);
     let main = m.assignee["device_id"].as_str();
     let backup = m.assignee["backup_device_id"].as_str();
     if main.is_none() && backup.is_none() {
         return Err("任务没有指定执行设备".into());
     }
-    if st.safety.is_global_estop() {
+    if st.estop.is_global() {
         return Err("全局急停中".into());
     }
     main.into_iter()
@@ -328,36 +375,110 @@ fn pick_device(st: &AppState, m: &Mission) -> Result<String, String> {
         .ok_or_else(|| "执行设备与备用设备都不在线或处于急停".into())
 }
 
+/// 等设备上线的最长时间：服务重启后机器人需要几秒重连，网络抖动也常在此范围内
+const ONLINE_GRACE: Duration = Duration::from_secs(60);
+/// 连续这么多个点位到不了就暂停：再跑下去只会一直失败
+const MAX_FAILED_POINTS: u32 = 3;
+
+async fn wait_online(st: &AppState, device: &str) -> bool {
+    let deadline = Instant::now() + ONLINE_GRACE;
+    while !st.hub.is_online(device) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    true
+}
+
+/// 主设备与备用设备都不在线时先等一会儿
+async fn pick_device_patiently(st: &AppState, m: &Mission) -> Result<String, String> {
+    let deadline = Instant::now() + ONLINE_GRACE;
+    loop {
+        match pick_device(st, m) {
+            Ok(d) => return Ok(d),
+            Err(e) => {
+                let ids = [&m.assignee["device_id"], &m.assignee["backup_device_id"]];
+                let offline = ids
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .all(|d| !st.hub.is_online(d));
+                let has_device = ids.iter().any(|v| v.is_string());
+                if !offline || !has_device || Instant::now() >= deadline {
+                    return Err(e);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// 设备是否声明了自主导航技能
+async fn supports_navigation(st: &AppState, device: &str) -> bool {
+    let meta: Option<Value> = sqlx::query_scalar("SELECT meta FROM devices WHERE id = $1")
+        .bind(device)
+        .fetch_optional(&st.db)
+        .await
+        .ok()
+        .flatten();
+    meta.is_some_and(|m| declares_navigation(&m))
+}
+
+fn declares_navigation(meta: &Value) -> bool {
+    let has = |key: &str, f: &dyn Fn(&Value) -> bool| {
+        meta[key].as_array().is_some_and(|a| a.iter().any(f))
+    };
+    has("skills", &|s| s["name"] == "navigate_to") || has("capabilities", &|c| c == "navigate_to")
+}
+
+/// 被要求停止时返回原因
+async fn cancelled(cancel: &mut watch::Receiver<Option<StopReason>>) -> StopReason {
+    match cancel.wait_for(Option::is_some).await {
+        Ok(r) => r.clone().unwrap_or(StopReason::External),
+        Err(_) => StopReason::External,
+    }
+}
+
+/// 控制权被收回时返回。导航指令可能要等几分钟才有回执，不能等它结束才发现
+async fn lease_lost(st: &AppState, id: Uuid, device: &str) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !st.leases.is_task_holder(device, id) {
+            return;
+        }
+    }
+}
+
 async fn run(st: &AppState, id: Uuid, mut cancel: watch::Receiver<Option<StopReason>>) {
     let Ok(Some(m)) = load(st, id).await else {
         return;
     };
-    let device = match pick_device(st, &m) {
-        Ok(d) => d,
-        Err(e) => {
-            finish(st, &m, None, Outcome::Failed(e), None).await;
-            return;
-        }
+    let picked = tokio::select! {
+        biased;
+        r = cancelled(&mut cancel) => Err(r.into()),
+        d = pick_device_patiently(st, &m) => d.map_err(Outcome::Failed),
     };
-    if let Err(e) = st.leases.acquire_for_task(id, &m.name, &device).await {
-        finish(st, &m, Some(&device), Outcome::Failed(e.to_string()), None).await;
-        return;
+    let device = match picked {
+        Ok(d) => d,
+        Err(o) => return finish(st, &m, None, o, None).await,
+    };
+    if !supports_navigation(st, &device).await {
+        let why = "设备不支持自主导航（没有上报 navigate_to 技能）".to_owned();
+        return finish(st, &m, None, Outcome::Failed(why), None).await;
     }
+    if let Err(e) = st.leases.acquire_for_task(id, &m.name, &device).await {
+        // 没拿到控制权：设备由别人控制，不能向它发停止
+        return finish(st, &m, None, Outcome::Failed(e.to_string()), None).await;
+    }
+    st.missions.set_device(id, &device);
     let entry = open_schedule_entry(st, &m, &device).await;
     events::record(st, &device, format!("开始执行任务「{}」", m.name), "info").await;
 
     let outcome = tokio::select! {
+        biased;
+        r = cancelled(&mut cancel) => r.into(),
+        () = lease_lost(st, id, &device) => Outcome::Failed("控制权已被收回".into()),
         o = execute(st, id, &device) => o,
-        r = async {
-            loop {
-                if let Some(r) = *cancel.borrow_and_update() {
-                    return r;
-                }
-                if cancel.changed().await.is_err() {
-                    return StopReason::External;
-                }
-            }
-        } => Outcome::Stopped(r),
     };
     let m = load(st, id).await.ok().flatten().unwrap_or(m);
     finish(st, &m, Some(&device), outcome, entry).await;
@@ -366,9 +487,12 @@ async fn run(st: &AppState, id: Uuid, mut cancel: watch::Receiver<Option<StopRea
 /// 逐点执行，直到一轮结束（非循环）或出错
 async fn execute(st: &AppState, id: Uuid, device: &str) -> Outcome {
     let step_timeout = Duration::from_secs(st.cfg.mission_step_timeout_secs);
+    let mut failed_points = 0;
     loop {
-        let Ok(Some(m)) = load(st, id).await else {
-            return Outcome::Stopped(StopReason::Deleted);
+        let m = match load(st, id).await {
+            Ok(Some(m)) => m,
+            Ok(None) => return Outcome::Stopped(StopReason::Deleted),
+            Err(e) => return Outcome::Failed(format!("读取任务失败：{e}")),
         };
         let points = waypoints(&m);
         if points.is_empty() {
@@ -385,21 +509,18 @@ async fn execute(st: &AppState, id: Uuid, device: &str) -> Outcome {
         let wp = &points[idx];
         let label = format!("任务「{}」", m.name);
 
-        if !st.leases.is_task_holder(device, id) {
-            return Outcome::Failed("控制权已被收回".into());
-        }
-
         let mut last_err = String::new();
         let mut arrived = false;
         let started = Instant::now();
-        for attempt in 0..=wp.retries {
+        let mut attempt = 0;
+        while attempt <= wp.retries {
             let cmd = Command::Action {
                 name: "navigate_to".into(),
                 params: json!({ "map_id": m.map_id, "x": wp.x, "y": wp.y, "yaw": wp.yaw }),
             };
             match control::execute_with_timeout(
                 st,
-                Actor::System(&label),
+                Actor::Program(&label),
                 device,
                 cmd,
                 Some(step_timeout),
@@ -412,34 +533,42 @@ async fn execute(st: &AppState, id: Uuid, device: &str) -> Outcome {
                 }
                 Ok(r) => last_err = r.message.unwrap_or_else(|| "机器人执行失败".into()),
                 Err(AppError::EstopActive) => return Outcome::Failed("急停中".into()),
-                Err(AppError::RobotOffline(_)) => return Outcome::Failed("设备掉线".into()),
+                Err(AppError::RobotOffline(_)) => {
+                    // 断线后机器人会自己停下；短暂掉线重连后重发这个点位，不计入重试次数
+                    if !wait_online(st, device).await {
+                        return Outcome::Failed("设备掉线".into());
+                    }
+                    continue;
+                }
                 Err(e) => last_err = e.to_string(),
             }
             tracing::warn!(mission = %id, point = %wp.name, attempt, error = %last_err, "点位导航失败");
-            if !st.leases.is_task_holder(device, id) {
-                return Outcome::Failed("控制权已被收回".into());
-            }
+            attempt += 1;
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
 
         if arrived {
+            failed_points = 0;
             for (name, skill, params) in &wp.actions {
                 let cmd = Command::Action {
                     name: skill.clone(),
                     params: params.clone(),
                 };
-                if let Ok(r) = control::execute(st, Actor::System(&label), device, cmd, true).await
-                    && r.ok != Some(true)
+                let why = match control::execute_with_timeout(
+                    st,
+                    Actor::Program(&label),
+                    device,
+                    cmd,
+                    Some(ACTION_TIMEOUT),
+                )
+                .await
                 {
-                    let why = r.message.unwrap_or_default();
-                    events::record(
-                        st,
-                        device,
-                        format!("{label} 在 {} 的动作「{name}」失败：{why}", wp.name),
-                        "warning",
-                    )
-                    .await;
-                }
+                    Ok(r) if r.ok == Some(true) => continue,
+                    Ok(r) => r.message.unwrap_or_else(|| "机器人执行失败".into()),
+                    Err(e) => e.to_string(),
+                };
+                let text = format!("{label} 在 {} 的动作「{name}」失败：{why}", wp.name);
+                events::record(st, device, text, "warning").await;
             }
             if wp.stay_secs > 0 {
                 tokio::time::sleep(Duration::from_secs(wp.stay_secs)).await;
@@ -458,10 +587,17 @@ async fn execute(st: &AppState, id: Uuid, device: &str) -> Outcome {
             {
                 tracing::warn!(error = %e, "生成任务告警失败");
             }
+            failed_points += 1;
+            if failed_points >= MAX_FAILED_POINTS {
+                return Outcome::Failed(format!("连续 {failed_points} 个点位未能到达"));
+            }
         }
         set_completed(st, id, idx as i32 + 1).await;
     }
 }
+
+/// 点位动作（拍照、挥手）比普通指令慢
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn set_completed(st: &AppState, id: Uuid, n: i32) {
     let _ = sqlx::query("UPDATE missions SET completed = $2, updated_at = now() WHERE id = $1")
@@ -477,7 +613,7 @@ async fn open_schedule_entry(st: &AppState, m: &Mission, device: &str) -> Option
     let now = Utc::now();
     let existing: Option<i64> = sqlx::query_scalar(
         "UPDATE schedule_entries SET device_id = $2, starts_at = LEAST(starts_at, $3)
-         WHERE id = (SELECT id FROM schedule_entries WHERE mission_id = $1 AND kind = 'run'
+         WHERE id = (SELECT id FROM schedule_entries WHERE mission_id = $1 AND kind = 'run' AND NOT cancelled
                      AND starts_at <= $3 + interval '5 minutes' AND ends_at >= $3
                      ORDER BY starts_at LIMIT 1)
          RETURNING id",
@@ -516,14 +652,17 @@ async fn finish(
     outcome: Outcome,
     entry: Option<i64>,
 ) {
-    if let Some(device) = device {
-        if !matches!(outcome, Outcome::Finished) {
-            let _ =
-                control::execute(st, Actor::System("任务停止"), device, Command::Stop, false).await;
-        }
-        if let Err(e) = st.leases.release_task(m.id).await {
-            tracing::warn!(error = %e, "释放任务控制权失败");
-        }
+    // 控制权可能已经转给别人：那时由接手方控制，不再发停止
+    if let Some(device) = device
+        && !matches!(outcome, Outcome::Finished)
+        && (st.leases.is_task_holder(device, m.id) || st.leases.current(device).is_none())
+    {
+        let stop = Actor::Program("任务停止");
+        let _ = control::execute(st, stop, device, Command::Stop, false).await;
+    }
+    // 即使没开始执行也要释放：控制权可能是别人转交过来的
+    if let Err(e) = st.leases.release_task(m.id).await {
+        tracing::warn!(error = %e, "释放任务控制权失败");
     }
     if let Some(entry) = entry {
         let _ = sqlx::query(
@@ -552,7 +691,7 @@ async fn finish(
             format!("任务「{}」已暂停：{why}", m.name),
             "warning",
         ),
-        Outcome::Stopped(StopReason::External) => {
+        Outcome::Stopped(StopReason::External | StopReason::Interrupted(_)) => {
             (None, format!("任务「{}」已停止", m.name), "info")
         }
         Outcome::Stopped(StopReason::Deleted) => {
@@ -608,13 +747,15 @@ pub fn local_day_range(st: &AppState, day: NaiveDate) -> (DateTime<Utc>, DateTim
     (from, from + chrono::Duration::days(1))
 }
 
-/// 按 schedule 重新生成某任务今天还没开始的自动排期（任务新建 / 修改 / 删除、每天零点）
+/// 按 schedule 重新生成某任务今天和明天还没开始的自动排期（任务新建 / 修改 / 删除、每天零点）。
+/// 提前生成明天的，零点整的任务才不会因为跨天而漏掉
 pub async fn plan_today(st: &AppState, mission_id: Option<Uuid>) -> AppResult<()> {
     let day = local_today(st);
-    let (from, to) = local_day_range(st, day);
+    let tomorrow = day.succ_opt().expect("date overflow");
+    let to = local_day_range(st, tomorrow).1;
     let now = Utc::now();
     sqlx::query(
-        "DELETE FROM schedule_entries WHERE auto AND starts_at > $1 AND starts_at < $2
+        "DELETE FROM schedule_entries WHERE auto AND NOT cancelled AND starts_at > $1 AND starts_at < $2
          AND ($3::uuid IS NULL OR mission_id = $3)",
     )
     .bind(now)
@@ -637,12 +778,18 @@ pub async fn plan_today(st: &AppState, mission_id: Option<Uuid>) -> AppResult<()
         let Some(device) = m.assignee["device_id"].as_str() else {
             continue;
         };
-        for t in sched.times_on(day) {
-            let Some(at) = tz.from_local_datetime(&day.and_time(*t)).single() else {
+        let mut runs = Vec::new();
+        for d in [day, tomorrow] {
+            for t in sched.times_on(d) {
+                runs.push(d.and_time(*t));
+            }
+        }
+        for local in runs {
+            let Some(at) = tz.from_local_datetime(&local).single() else {
                 continue;
             };
             let at = at.with_timezone(&Utc);
-            if at <= now || at < from {
+            if at <= now {
                 continue;
             }
             sqlx::query(
@@ -695,10 +842,11 @@ pub async fn scheduler(st: AppState) {
                 tracing::warn!(error = %e, "生成今日排期失败");
             }
         }
-        if let Err(e) = trigger_due(&st, last, now).await {
-            tracing::error!(error = %e, "检查到点任务失败");
+        // 查询失败时不推进时间窗口，下次补上
+        match trigger_due(&st, last, now).await {
+            Ok(()) => last = now,
+            Err(e) => tracing::error!(error = %e, "检查到点任务失败"),
         }
-        last = now;
     }
 }
 
@@ -707,22 +855,21 @@ async fn trigger_due(
     from: DateTime<FixedOffset>,
     to: DateTime<FixedOffset>,
 ) -> AppResult<()> {
-    let missions: Vec<Mission> =
-        sqlx::query_as("SELECT * FROM missions WHERE state = 'scheduled' AND schedule IS NOT NULL")
-            .fetch_all(&st.db)
-            .await?;
-    for m in missions {
-        let Some(sched) = m.schedule.as_deref().and_then(parse_schedule) else {
-            continue;
-        };
-        if !due_between(&sched, from, to) {
-            continue;
-        }
+    let due: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT m.id FROM schedule_entries e JOIN missions m ON m.id = e.mission_id
+         WHERE e.kind = 'run' AND NOT e.cancelled AND e.starts_at > $1 AND e.starts_at <= $2
+           AND m.state = 'scheduled'",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(&st.db)
+    .await?;
+    for id in due {
         let started: Option<Mission> = sqlx::query_as(
             "UPDATE missions SET state = 'running', completed = 0, updated_at = now()
              WHERE id = $1 AND state = 'scheduled' RETURNING *",
         )
-        .bind(m.id)
+        .bind(id)
         .fetch_optional(&st.db)
         .await?;
         if let Some(m) = started {
@@ -779,21 +926,17 @@ mod tests {
     }
 
     #[test]
-    fn due_window() {
-        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
-        let s = parse_schedule("每天 09:00").unwrap();
-        let at = |h, m, sec| tz.with_ymd_and_hms(2026, 11, 9, h, m, sec).unwrap();
-        assert!(due_between(&s, at(8, 59, 50), at(9, 0, 5)));
-        assert!(due_between(&s, at(8, 59, 50), at(9, 0, 0)));
-        assert!(!due_between(&s, at(9, 0, 0), at(9, 0, 15)));
-        assert!(!due_between(&s, at(8, 0, 0), at(8, 59, 59)));
-        // 跨零点
-        let s = parse_schedule("每天 00:00").unwrap();
-        let late = tz.with_ymd_and_hms(2026, 11, 8, 23, 59, 50).unwrap();
-        assert!(due_between(&s, late, at(0, 0, 5)));
-        // 2026-11-09 是周一，「周末」不触发
-        let s = parse_schedule("周末 09:00").unwrap();
-        assert!(!due_between(&s, at(8, 59, 50), at(9, 0, 5)));
+    fn navigation_capability() {
+        assert!(declares_navigation(
+            &json!({"skills": [{"name": "navigate_to"}]})
+        ));
+        assert!(declares_navigation(
+            &json!({"capabilities": ["move", "navigate_to"]})
+        ));
+        assert!(!declares_navigation(
+            &json!({"skills": [{"name": "hello"}]})
+        ));
+        assert!(!declares_navigation(&json!({})));
     }
 
     #[test]

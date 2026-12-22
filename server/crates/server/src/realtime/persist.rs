@@ -1,7 +1,7 @@
 //! 遥测批量入库：机器人连接任务把抽样后的帧放进队列，这里每秒批量 INSERT 一次，
 //! 避免高频单条写入压垮数据库。队列满时直接丢弃（实时链路优先）。
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use tokio::sync::mpsc;
@@ -33,19 +33,40 @@ pub fn spawn_telemetry_writer(db: PgPool) -> mpsc::Sender<TelemetrySample> {
             if buf.is_empty() {
                 continue;
             }
-            if let Err(e) = flush(&db, &buf).await {
-                tracing::warn!(error = %e, rows = buf.len(), "遥测入库失败");
-            }
+            store(&db, &buf).await;
             buf.clear();
         }
         if !buf.is_empty() {
-            let _ = flush(&db, &buf).await;
+            store(&db, &buf).await;
         }
     });
     tx
 }
 
-async fn flush(db: &PgPool, rows: &[TelemetrySample]) -> sqlx::Result<()> {
+/// 整批失败时按设备拆开重试：一台设备被删除或发来异常数据，不能连累其他设备
+async fn store(db: &PgPool, rows: &[TelemetrySample]) {
+    let Err(e) = flush(db, rows).await else {
+        return;
+    };
+    if !matches!(e, sqlx::Error::Database(_)) {
+        tracing::warn!(error = %e, rows = rows.len(), "遥测入库失败");
+        return;
+    }
+    let mut by_device: HashMap<&str, Vec<&TelemetrySample>> = HashMap::new();
+    for r in rows {
+        by_device.entry(&r.device_id).or_default().push(r);
+    }
+    for (device, rows) in by_device {
+        if let Err(e) = flush(db, rows.iter().copied()).await {
+            tracing::warn!(error = %e, device, rows = rows.len(), "遥测入库失败");
+        }
+    }
+}
+
+async fn flush<'a>(
+    db: &PgPool,
+    rows: impl IntoIterator<Item = &'a TelemetrySample>,
+) -> sqlx::Result<()> {
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "INSERT INTO telemetry (device_id, ts, battery, vx, vy, wz, roll, pitch, yaw, voltage, current, max_motor_temp, latency_ms, data) ",
     );

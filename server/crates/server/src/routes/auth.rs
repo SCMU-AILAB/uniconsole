@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    auth::{self, AuthUser, totp},
+    auth::{self, AuthUser},
     error::{AppError, AppResult},
     extract::ClientInfo,
     models::{Member, MemberRow},
+    realtime::Kick,
     services::{
         audit,
         email_codes::{self, PURPOSE_REGISTER, normalize_email},
@@ -53,7 +54,8 @@ pub async fn login(
         None => normalize_handle(&req.handle).unwrap_or_default(),
     };
     let key = LoginLimiter::key(&ident, &info.ip);
-    st.login_limiter.check(&key)?;
+    st.login_limiter.attempt_ip(&info.ip)?;
+    st.login_limiter.attempt(&key)?;
 
     let row: Option<MemberRow> = match &email {
         Some(_) => sqlx::query_as("SELECT * FROM members WHERE lower(email) = $1"),
@@ -68,19 +70,19 @@ pub async fn login(
     let ok = auth::verify_password_async(req.password, hash).await;
     let row = match row {
         Some(r) if ok => r,
-        _ => {
-            st.login_limiter.fail(&key);
-            return Err(AppError::BadCredentials);
-        }
+        _ => return Err(AppError::BadCredentials),
     };
     sessions::ensure_active(&row)?;
 
     if row.two_factor {
         let secret = row.totp_secret.as_deref().unwrap_or_default();
         match req.code.as_deref() {
-            None | Some("") => return Err(AppError::TwoFactorRequired),
-            Some(code) if !totp::verify(secret, code, Utc::now().timestamp()) => {
-                st.login_limiter.fail(&key);
+            None | Some("") => {
+                // 密码已经正确，只是还没输验证码：不算失败
+                st.login_limiter.reset(&key);
+                return Err(AppError::TwoFactorRequired);
+            }
+            Some(code) if !st.login_limiter.verify_totp(row.id, secret, code) => {
                 return Err(AppError::TwoFactorInvalid);
             }
             Some(_) => {}
@@ -98,6 +100,11 @@ pub async fn logout(State(st): State<AppState>, user: AuthUser) -> AppResult<Sta
         .bind(user.session_id)
         .execute(&st.db)
         .await?;
+    st.hub.kick_user(Kick {
+        member_id: user.id,
+        session_id: Some(user.session_id),
+        except: None,
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -170,6 +177,7 @@ pub async fn accept_invite(
         session_id: uuid::Uuid::nil(),
         name: row.name.clone(),
         role: row.role,
+        video_only: false,
         client: info.client.clone(),
         ip: info.ip.clone(),
     };
@@ -204,6 +212,8 @@ pub async fn change_password(
     Json(req): Json<ChangePassword>,
 ) -> AppResult<StatusCode> {
     auth::check_password_policy(&req.new_password).map_err(AppError::bad_request)?;
+    let key = format!("password|{}", user.id);
+    st.login_limiter.attempt(&key)?;
     let hash: Option<String> =
         sqlx::query_scalar("SELECT password_hash FROM members WHERE id = $1")
             .bind(user.id)
@@ -212,6 +222,7 @@ pub async fn change_password(
     if !auth::verify_password_async(req.old_password, hash).await {
         return Err(AppError::bad_request("原密码错误"));
     }
+    st.login_limiter.reset(&key);
     let new_hash = auth::hash_password_async(req.new_password).await?;
     sqlx::query("UPDATE members SET password_hash = $2 WHERE id = $1")
         .bind(user.id)
@@ -264,10 +275,11 @@ pub async fn register_code(
     ensure_registration(&st)?;
     let email =
         normalize_email(&req.email).ok_or_else(|| AppError::bad_request("邮箱格式不正确"))?;
+    // 先限流再查库：否则可以无限次探测哪些邮箱注册过
+    st.code_limiter.hit(&info.ip)?;
     if email_taken(&st, &email).await? {
         return Err(AppError::conflict("该邮箱已注册，请直接登录"));
     }
-    st.code_limiter.hit(&info.ip)?;
     let code = email_codes::issue(&st, PURPOSE_REGISTER, &email).await?;
     let minutes = email_codes::CODE_TTL_SECS / 60;
     let body = format!(
@@ -304,6 +316,7 @@ pub async fn register(
     Json(req): Json<RegisterReq>,
 ) -> AppResult<(StatusCode, Json<LoginResponse>)> {
     ensure_registration(&st)?;
+    st.login_limiter.attempt_ip(&info.ip)?;
     let email =
         normalize_email(&req.email).ok_or_else(|| AppError::bad_request("邮箱格式不正确"))?;
     let handle = normalize_handle(&req.handle)

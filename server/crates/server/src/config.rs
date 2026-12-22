@@ -9,8 +9,11 @@ pub struct Config {
     pub db_max_connections: u32,
     pub jwt_secret: String,
     pub jwt_ttl_secs: i64,
-    /// 允许的前端来源；空 = 允许任意来源（仅开发）
+    /// 允许跨域访问的网页来源。空 = 不允许（桌面 / 移动客户端不受影响）；`*` = 任意（仅开发）
     pub cors_origins: Vec<String>,
+    /// 服务前面有反向代理：来自本机的连接按 `X-Forwarded-For` 的最后一段识别客户端 IP。
+    /// 没有代理时必须为 false，否则客户端可以伪造 IP 绕过登录限流
+    pub trust_proxy: bool,
     /// 机器人多久没有任何消息判定为断联
     pub robot_timeout_ms: u64,
     /// 下发给机器人的遥测频率
@@ -65,11 +68,21 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         let jwt_secret = env::var("JWT_SECRET").context("必须设置 JWT_SECRET")?;
         anyhow::ensure!(jwt_secret.len() >= 32, "JWT_SECRET 至少 32 个字符");
+        anyhow::ensure!(
+            !jwt_secret.contains("change-me"),
+            "JWT_SECRET 还是示例值，请换成随机值：openssl rand -hex 32"
+        );
 
         let bootstrap_admin = match (env::var("BOOTSTRAP_ADMIN"), env::var("BOOTSTRAP_PASSWORD")) {
             (Ok(h), Ok(p)) if !h.is_empty() && !p.is_empty() => Some((h, p)),
             _ => None,
         };
+        anyhow::ensure!(
+            bootstrap_admin
+                .as_ref()
+                .is_none_or(|(_, p)| !p.contains("change-me")),
+            "BOOTSTRAP_PASSWORD 还是示例值，请改成自己的密码"
+        );
 
         Ok(Self {
             bind_addr: var("BIND_ADDR", SocketAddr::from(([0, 0, 0, 0], 8080)))?,
@@ -84,6 +97,7 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .collect(),
+            trust_proxy: var("TRUST_PROXY", false)?,
             robot_timeout_ms: var("ROBOT_TIMEOUT_MS", 1500)?,
             telemetry_hz: var("TELEMETRY_HZ", 10)?,
             telemetry_persist_ms: var("TELEMETRY_PERSIST_MS", 1000)?,

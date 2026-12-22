@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, FromRef, FromRequestParts},
@@ -21,6 +21,8 @@ pub struct AuthUser {
     pub session_id: Uuid,
     pub name: String,
     pub role: Role,
+    /// 只能看视频（访客观察者）：不提供遥测、点云、日志与录制
+    pub video_only: bool,
     /// X-Client（审计日志「客户端」列，如「macOS · 1.0.0」）
     pub client: String,
     pub ip: String,
@@ -37,6 +39,35 @@ impl AuthUser {
             return Err(AppError::forbidden("没有权限执行该操作"));
         }
         Ok(())
+    }
+
+    /// 遥测、点云、日志、录制等传感器数据
+    pub fn require_sensor_data(&self) -> Result<(), AppError> {
+        if self.video_only {
+            return Err(AppError::forbidden("该账号只能查看视频"));
+        }
+        self.require(Perm::ViewSensors)
+    }
+
+    /// 能否触发急停，见 `access::require_estop`
+    pub fn may_estop(&self, sees_any_device: bool) -> bool {
+        sees_any_device || matches!(self.role, Role::Admin | Role::Owner)
+    }
+
+    /// 长连接复查：会话未吊销，且角色与建立连接时相同
+    pub async fn still_valid(&self, db: &sqlx::PgPool) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM sessions s JOIN members m ON m.id = s.member_id
+                 WHERE s.id = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
+                   AND m.role = $2 AND (m.video_only AND m.role = 'viewer') = $3 AND NOT m.disabled
+                   AND (m.expires_at IS NULL OR m.expires_at > now()))",
+        )
+        .bind(self.session_id)
+        .bind(self.role)
+        .bind(self.video_only)
+        .fetch_one(db)
+        .await
     }
 
     pub fn is_admin(&self) -> bool {
@@ -76,7 +107,7 @@ pub struct ClientInfo {
 }
 
 impl ClientInfo {
-    pub fn from_parts(parts: &Parts) -> Self {
+    pub fn from_parts(parts: &Parts, trust_proxy: bool) -> Self {
         let client = parts
             .headers
             .get("x-client")
@@ -87,20 +118,36 @@ impl ClientInfo {
             .filter(|c| !c.is_control())
             .take(64)
             .collect();
-        let ip = parts
+        let peer = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip().to_string())
+            .map(|c| c.0.ip().to_canonical());
+        // 只取最后一段：它由我们自己的代理追加，前面的可以由客户端随意填写
+        let forwarded = parts
+            .headers
+            .get("x-forwarded-for")
+            .filter(|_| trust_proxy && peer.is_some_and(|p| p.is_loopback()))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok());
+        let ip = forwarded
+            .or(peer)
+            .map(|ip| ip.to_string())
             .unwrap_or_default();
         Self { client, ip }
     }
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientInfo {
+impl<S> FromRequestParts<S> for ClientInfo
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self::from_parts(parts))
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let trust = AppState::from_ref(state).cfg.trust_proxy;
+        Ok(Self::from_parts(parts, trust))
     }
 }
 
@@ -112,6 +159,7 @@ type SessionLookup = (
     Option<DateTime<Utc>>,
     Option<DateTime<Utc>>,
     DateTime<Utc>,
+    bool,
 );
 
 impl<S> FromRequestParts<S> for AuthUser
@@ -132,7 +180,8 @@ where
                  UPDATE sessions SET last_seen_at = now()
                  WHERE id = $1 AND last_seen_at < now() - interval '60 seconds'
              )
-             SELECT m.id, m.name, m.role, m.disabled, m.expires_at, s.revoked_at, s.expires_at
+             SELECT m.id, m.name, m.role, m.disabled, m.expires_at, s.revoked_at, s.expires_at,
+                    m.video_only AND m.role = 'viewer'
              FROM sessions s JOIN members m ON m.id = s.member_id
              WHERE s.id = $1",
         )
@@ -140,7 +189,16 @@ where
         .fetch_optional(&app.db)
         .await?;
 
-        let Some((member_id, name, role, disabled, member_expires, revoked, session_expires)) = row
+        let Some((
+            member_id,
+            name,
+            role,
+            disabled,
+            member_expires,
+            revoked,
+            session_expires,
+            video_only,
+        )) = row
         else {
             return Err(AppError::Unauthorized);
         };
@@ -155,12 +213,13 @@ where
             return Err(AppError::forbidden("账号已过期"));
         }
 
-        let info = ClientInfo::from_parts(parts);
+        let info = ClientInfo::from_parts(parts, app.cfg.trust_proxy);
         Ok(AuthUser {
             id: member_id,
             session_id: claims.sid,
             name,
             role,
+            video_only,
             client: info.client,
             ip: info.ip,
         })
@@ -169,7 +228,28 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::decode_header;
+    use std::net::SocketAddr;
+
+    use axum::{extract::ConnectInfo, http::Request};
+
+    use super::{ClientInfo, decode_header};
+
+    #[test]
+    fn forwarded_ip_only_from_trusted_local_proxy() {
+        let ip = |peer: &str, trust| {
+            let (mut parts, ()) = Request::builder()
+                .header("x-forwarded-for", "6.6.6.6, 1.2.3.4")
+                .body(())
+                .unwrap()
+                .into_parts();
+            let peer: SocketAddr = peer.parse().unwrap();
+            parts.extensions.insert(ConnectInfo(peer));
+            ClientInfo::from_parts(&parts, trust).ip
+        };
+        assert_eq!(ip("127.0.0.1:1", true), "1.2.3.4");
+        assert_eq!(ip("127.0.0.1:1", false), "127.0.0.1");
+        assert_eq!(ip("9.9.9.9:1", true), "9.9.9.9");
+    }
 
     #[test]
     fn x_client_encodings() {

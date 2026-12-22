@@ -8,12 +8,13 @@ use axum::{
     response::Response,
 };
 use chrono::{DateTime, Duration, Utc};
+use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    auth::{AuthUser, Perm},
+    auth::{Access, AuthUser, Perm},
     error::{AppError, AppResult},
     extract::MaybeJson,
     models::RecordingRow,
@@ -34,12 +35,12 @@ pub async fn list(
     user: AuthUser,
     Query(q): Query<ListQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
-    user.require(Perm::ViewSensors)?;
+    user.require_sensor_data()?;
     let visible = access::visible_devices(&st.db, &user).await?;
     let rows: Vec<RecordingRow> = sqlx::query_as(
         "SELECT * FROM recordings
          WHERE ($1::text IS NULL OR $1 = ANY(tags)) AND ($2::text IS NULL OR $2 = ANY(device_ids))
-           AND ($3::text[] IS NULL OR device_ids && $3)
+           AND ($3::text[] IS NULL OR device_ids <@ $3)
          ORDER BY start_at DESC LIMIT $4",
     )
     .bind(q.tag)
@@ -48,10 +49,12 @@ pub async fn list(
     .bind(q.limit.unwrap_or(50).clamp(1, 200))
     .fetch_all(&st.db)
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(recordings::view(&st, r).await?);
-    }
+    // 每条录制要统计好几次遥测：并发查，但不占满连接池
+    let out: Vec<Value> = futures::stream::iter(rows)
+        .map(|r| recordings::view(&st, r))
+        .buffered(6)
+        .try_collect()
+        .await?;
     Ok(Json(out))
 }
 
@@ -63,13 +66,32 @@ async fn load(st: &AppState, id: Uuid) -> AppResult<RecordingRow> {
         .ok_or_else(|| AppError::not_found("录制不存在"))
 }
 
+/// 录制里的每台设备都要有权限：多机录制不能因为看得到其中一台就看到全部
+async fn load_visible(
+    st: &AppState,
+    user: &AuthUser,
+    perm: Perm,
+    id: Uuid,
+) -> AppResult<RecordingRow> {
+    let r = load(st, id).await?;
+    for d in &r.device_ids {
+        match access::require_device(&st.db, user, perm, d).await {
+            // 设备已删除：录制仍可由能看全部设备的人查看
+            Err(AppError::NotFound(_)) if user.access(perm) == Access::All => {}
+            other => other?,
+        }
+    }
+    Ok(r)
+}
+
 pub async fn get(
     State(st): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
-    user.require(Perm::ViewSensors)?;
-    Ok(Json(recordings::view(&st, load(&st, id).await?).await?))
+    user.require_sensor_data()?;
+    let r = load_visible(&st, &user, Perm::ViewSensors, id).await?;
+    Ok(Json(recordings::view(&st, r).await?))
 }
 
 #[derive(Deserialize)]
@@ -89,11 +111,14 @@ pub async fn create(
     user: AuthUser,
     Json(req): Json<NewRecording>,
 ) -> AppResult<(StatusCode, Json<Value>)> {
-    user.require(Perm::ViewSensors)?;
+    user.require_sensor_data()?;
     if req.end <= req.start || req.device_ids.is_empty() {
         return Err(AppError::bad_request(
             "请选择设备，结束时间必须晚于开始时间",
         ));
+    }
+    if req.name.trim().is_empty() || req.name.chars().count() > 100 {
+        return Err(AppError::bad_request("录制名称需要 1–100 个字"));
     }
     for d in &req.device_ids {
         access::require_device(&st.db, &user, Perm::ViewSensors, d).await?;
@@ -134,7 +159,7 @@ pub async fn remove(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
-    user.require(Perm::Maintenance)?;
+    load_visible(&st, &user, Perm::Maintenance, id).await?;
     let name: Option<String> =
         sqlx::query_scalar("DELETE FROM recordings WHERE id = $1 RETURNING name")
             .bind(id)
@@ -163,8 +188,8 @@ pub async fn samples(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
-    user.require(Perm::ViewSensors)?;
-    let r = load(&st, id).await?;
+    user.require_sensor_data()?;
+    let r = load_visible(&st, &user, Perm::ViewSensors, id).await?;
     let rows: Vec<SampleRow> = sqlx::query_as(
         "SELECT width_bucket(extract(epoch FROM ts), extract(epoch FROM $2::timestamptz),
                              extract(epoch FROM $3::timestamptz), 120)::int AS b,
@@ -180,13 +205,13 @@ pub async fn samples(
     .await?;
     let mut temperature = vec![Value::Null; 120];
     let mut velocity = vec![Value::Null; 120];
-    let mut trajectory = Vec::new();
+    let mut trajectory = vec![Value::Null; 120];
     for (b, t, v, x, y) in rows {
         if (1..=120).contains(&b) {
             temperature[(b - 1) as usize] = json!(t);
             velocity[(b - 1) as usize] = json!(v);
             if let (Some(x), Some(y)) = (x, y) {
-                trajectory.push(json!([x, y]));
+                trajectory[(b - 1) as usize] = json!([x, y]);
             }
         }
     }
@@ -214,8 +239,8 @@ pub async fn clip(
     Path(id): Path<Uuid>,
     Json(c): Json<Clip>,
 ) -> AppResult<(StatusCode, Json<Value>)> {
-    user.require(Perm::ViewSensors)?;
-    let r = load(&st, id).await?;
+    user.require_sensor_data()?;
+    let r = load_visible(&st, &user, Perm::ViewSensors, id).await?;
     let total = (r.end_at - r.start_at).num_milliseconds();
     if c.from_ms < 0 || c.to_ms <= c.from_ms || c.to_ms > total {
         return Err(AppError::bad_request(format!(
@@ -266,7 +291,7 @@ pub async fn export(
     Path(id): Path<Uuid>,
     body: MaybeJson<ExportReq>,
 ) -> AppResult<Json<Value>> {
-    user.require(Perm::ViewSensors)?;
+    user.require_sensor_data()?;
     let format = body
         .into_inner()
         .and_then(|b| b.format)
@@ -280,7 +305,8 @@ pub async fn export(
         }
         _ => return Err(AppError::bad_request("format 只能是 mcap 或 rosbag")),
     }
-    let r = load(&st, id).await?;
+    let r = load_visible(&st, &user, Perm::ViewSensors, id).await?;
+    export::ensure_exportable(&r)?;
     let now = Utc::now();
     let token = export::link_token(&st.cfg.jwt_secret, &format!("recording:{id}"), now);
     audit::record(
@@ -325,7 +351,7 @@ pub async fn download(
 
 /// GET /recordings/storage
 pub async fn storage(State(st): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
-    user.require(Perm::ViewSensors)?;
+    user.require_sensor_data()?;
     let used: i64 = sqlx::query_scalar(
         "SELECT (pg_total_relation_size('telemetry') + pg_total_relation_size('command_log'))::bigint",
     )

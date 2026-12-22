@@ -13,10 +13,12 @@ use crate::{
     auth::{AuthUser, Perm},
     error::AppResult,
     extract::MaybeJson,
-    models::{Lease, LeaseHolderKind, LeaseRequest},
-    protocol::ServerEvent,
+    models::{Lease, LeaseHolderKind, LeaseRequest, Mission},
+    protocol::{Command, ServerEvent},
     services::{
-        access, audit, events,
+        access, audit,
+        control::{self, Actor},
+        events,
         leases::{AcquireOutcome, TransferTarget},
     },
     state::AppState,
@@ -82,6 +84,12 @@ pub struct AcquireReq {
     #[serde(default)]
     pub reason: String,
     pub expected_secs: Option<i32>,
+}
+
+/// 控制权换人或释放后让设备停下：交接期间不能继续按前一个人的速度走
+async fn stop_after_handover(st: &AppState, device_id: &str) {
+    let actor = Actor::System("控制权交接");
+    let _ = control::execute(st, actor, device_id, Command::Stop, false).await;
 }
 
 /// POST /devices/{id}/lease
@@ -154,6 +162,7 @@ pub async fn renew(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Lease>> {
+    access::require_device(&st.db, &user, Perm::HoldLease, &id).await?;
     let p = st.safety.policies();
     let lease = st
         .leases
@@ -190,6 +199,7 @@ pub async fn release(
     let label = audit::device_label(&st, &id).await;
     if !q.force {
         st.leases.release(&id, Some(user.id)).await?;
+        stop_after_handover(&st, &id).await;
         events::record(&st, &id, format!("{} 释放控制权", user.name), "neutral").await;
         audit::record(
             &st,
@@ -216,6 +226,7 @@ pub async fn release(
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| "未填写原因".into());
     let lease = st.leases.release(&id, None).await?;
+    stop_after_handover(&st, &id).await;
     let holder_name = match lease.holder_kind {
         LeaseHolderKind::User => {
             audit::member_label(&st, lease.holder_id.unwrap_or_default()).await
@@ -262,6 +273,19 @@ pub async fn transfer(
         .leases
         .transfer(&user, &id, &label, &req.target, term)
         .await?;
+    stop_after_handover(&st, &id).await;
+    if let TransferTarget::Task { id: mission } = req.target {
+        // 转给任务就是让它接着跑：启动后由它继承这份控制权
+        let m: Mission = sqlx::query_as(
+            "UPDATE missions SET state = 'running', updated_at = now() WHERE id = $1 RETURNING *",
+        )
+        .bind(mission)
+        .fetch_one(&st.db)
+        .await?;
+        st.missions.sync(&st, &m);
+        st.hub
+            .publish(ServerEvent::changed("missions", Some(mission)));
+    }
     let note = req.note.filter(|n| !n.trim().is_empty());
     let target_name = match req.target {
         TransferTarget::User { id: m } => {
@@ -321,6 +345,7 @@ pub async fn approve(
             .await?;
     let label = audit::device_label(&st, device.as_deref().unwrap_or_default()).await;
     let (lease, req) = st.leases.approve(&user, id, &label).await?;
+    stop_after_handover(&st, &req.device_id).await;
     let who = audit::member_label(&st, req.requester_id).await;
     st.hub.publish(ServerEvent::Notice {
         member_id: req.requester_id,

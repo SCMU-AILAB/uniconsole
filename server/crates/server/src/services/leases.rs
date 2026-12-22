@@ -18,7 +18,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    auth::AuthUser,
+    auth::{Access, AuthUser, Perm, rbac},
     error::{AppError, AppResult},
     models::{Lease, LeaseHolderKind, LeaseRequest, Role},
     protocol::ServerEvent,
@@ -60,6 +60,10 @@ pub struct LeaseService {
     db: PgPool,
     hub: Arc<Hub>,
     cache: DashMap<String, Lease>,
+    /// 联调会话 → 发起人（发起人不会变更），避免每条指令查库
+    session_owners: DashMap<Uuid, Uuid>,
+    /// 写库与更新缓存必须按同样的顺序发生，否则并发的获取 / 释放会让缓存留下旧值
+    write: tokio::sync::Mutex<()>,
     /// 设备 → (持有者, 最近一次操作)，用于空闲释放
     activity: DashMap<String, (Uuid, Instant)>,
     /// stop_only 策略下已经处理过（停过车）的过期租约
@@ -71,11 +75,17 @@ impl LeaseService {
         let rows: Vec<Lease> = sqlx::query_as("SELECT * FROM leases")
             .fetch_all(&db)
             .await?;
+        let owners: Vec<(Uuid, Uuid)> =
+            sqlx::query_as("SELECT id, owner_id FROM fleet_sessions WHERE active")
+                .fetch_all(&db)
+                .await?;
         let cache = rows.into_iter().map(|l| (l.device_id.clone(), l)).collect();
         Ok(Self {
             db,
             hub,
             cache,
+            session_owners: owners.into_iter().collect(),
+            write: tokio::sync::Mutex::new(()),
             activity: DashMap::new(),
             expired_handled: DashMap::new(),
         })
@@ -122,23 +132,37 @@ impl LeaseService {
             .is_some_and(|l| l.held_by_user(user))
     }
 
-    /// 用户是否可以对该设备下发运动指令（单机租约或自己发起的联调会话）
-    pub async fn can_drive(&self, device_id: &str, user: Uuid) -> AppResult<bool> {
-        let Some(lease) = self.current(device_id) else {
-            return Ok(false);
-        };
+    /// 用户是否可以对该设备下发运动指令（单机租约或自己发起的联调会话）。只读内存
+    pub fn can_drive(&self, device_id: &str, user: Uuid) -> bool {
+        self.current(device_id)
+            .is_some_and(|l| self.is_driver(&l, user))
+    }
+
+    fn is_driver(&self, lease: &Lease, user: Uuid) -> bool {
         match lease.holder_kind {
-            LeaseHolderKind::User => Ok(lease.holder_id == Some(user)),
-            LeaseHolderKind::Session => {
-                let owner: Option<Uuid> =
-                    sqlx::query_scalar("SELECT owner_id FROM fleet_sessions WHERE id = $1")
-                        .bind(lease.session_id)
-                        .fetch_optional(&self.db)
-                        .await?;
-                Ok(owner == Some(user))
-            }
-            LeaseHolderKind::Task => Ok(false),
+            LeaseHolderKind::User => lease.holder_id == Some(user),
+            LeaseHolderKind::Session => lease
+                .session_id
+                .is_some_and(|s| self.session_owners.get(&s).is_some_and(|o| *o == user)),
+            LeaseHolderKind::Task => false,
         }
+    }
+
+    /// 某成员正在控制的全部设备：单机租约，以及自己发起的联调会话
+    pub fn driven_by(&self, user: Uuid) -> Vec<Lease> {
+        let now = Utc::now();
+        self.cache
+            .iter()
+            .filter(|l| !l.is_expired(now) && self.is_driver(l, user))
+            .map(|l| l.clone())
+            .collect()
+    }
+
+    /// 设备已删除：数据库里的租约随设备级联删除，这里清掉缓存
+    pub fn forget_device(&self, device_id: &str) {
+        self.cache.remove(device_id);
+        self.activity.remove(device_id);
+        self.expired_handled.remove(device_id);
     }
 
     /// 持有者操作了设备（空闲释放计时清零）
@@ -151,8 +175,10 @@ impl LeaseService {
         match &lease {
             Some(l) => {
                 self.cache.insert(device_id.to_owned(), l.clone());
+                // 只在换人时重新计时：页面自动续约不算操作，否则空闲释放永远不会触发
                 if l.holder_kind == LeaseHolderKind::User
                     && let Some(h) = l.holder_id
+                    && self.activity.get(device_id).is_none_or(|a| a.0 != h)
                 {
                     self.touch(device_id, h);
                 }
@@ -201,6 +227,7 @@ impl LeaseService {
         expected_secs: Option<i32>,
         term_secs: i64,
     ) -> AppResult<AcquireOutcome> {
+        let _guard = self.write.lock().await;
         let granted: Option<Lease> = sqlx::query_as(UPSERT_USER_LEASE)
             .bind(device_id)
             .bind(user.id)
@@ -268,6 +295,7 @@ impl LeaseService {
         term_secs: i64,
         allow_expired: bool,
     ) -> AppResult<Lease> {
+        let _guard = self.write.lock().await;
         let lease: Option<Lease> = sqlx::query_as(
             "UPDATE leases SET expires_at = now() + make_interval(secs => $3)
              WHERE device_id = $1 AND holder_kind = 'user' AND holder_id = $2
@@ -287,6 +315,7 @@ impl LeaseService {
 
     /// 释放。`holder = Some(id)` 只释放该成员持有的租约；`None` 为强制收回（任何持有者）。
     pub async fn release(&self, device_id: &str, holder: Option<Uuid>) -> AppResult<Lease> {
+        let _guard = self.write.lock().await;
         let released: Option<Lease> = sqlx::query_as(
             "DELETE FROM leases WHERE device_id = $1
              AND ($2::uuid IS NULL OR (holder_kind = 'user' AND holder_id = $2))
@@ -349,6 +378,49 @@ impl LeaseService {
         Ok(())
     }
 
+    /// 接手控制权的人必须自己也有资格申请这台设备：角色、授权、账号状态
+    pub async fn ensure_can_hold(&self, member: Uuid, device_id: &str) -> AppResult<()> {
+        let row: Option<(Role, bool)> = sqlx::query_as(
+            "SELECT m.role, (d.owner_id = m.id OR EXISTS (
+                 SELECT 1 FROM device_grants g WHERE g.device_id = d.id AND g.member_id = m.id)) IS TRUE
+             FROM members m, devices d
+             WHERE m.id = $1 AND d.id = $2 AND NOT m.disabled
+               AND (m.expires_at IS NULL OR m.expires_at > now())",
+        )
+        .bind(member)
+        .bind(device_id)
+        .fetch_optional(&self.db)
+        .await?;
+        let ok = row.is_some_and(
+            |(role, granted)| match rbac::access(role, Perm::HoldLease) {
+                Access::All => true,
+                Access::Scoped => granted,
+                Access::None => false,
+            },
+        );
+        if ok {
+            Ok(())
+        } else {
+            Err(AppError::bad_request(
+                "对方没有这台设备的控制权限，或账号已停用",
+            ))
+        }
+    }
+
+    async fn ensure_task_uses(&self, mission: Uuid, device_id: &str) -> AppResult<()> {
+        let assignee: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT assignee FROM missions WHERE id = $1")
+                .bind(mission)
+                .fetch_optional(&self.db)
+                .await?;
+        let a = assignee.ok_or_else(|| AppError::not_found("任务不存在"))?;
+        if a["device_id"] == device_id || a["backup_device_id"] == device_id {
+            Ok(())
+        } else {
+            Err(AppError::bad_request("这个任务没有指定这台设备"))
+        }
+    }
+
     /// 批准申请：控制权转给申请人，时长为申请里的预计时长
     pub async fn approve(
         &self,
@@ -361,6 +433,9 @@ impl LeaseService {
             return Err(AppError::forbidden("只有当前控制者或管理者可以批准"));
         }
         self.ensure_not_session(&req.device_id, device_label)?;
+        self.ensure_can_hold(req.requester_id, &req.device_id)
+            .await?;
+        let _guard = self.write.lock().await;
 
         let mut tx = self.db.begin().await?;
         let updated = sqlx::query(
@@ -419,6 +494,11 @@ impl LeaseService {
             return Err(AppError::forbidden("只有当前控制者或管理者可以转交控制权"));
         }
         self.ensure_not_session(device_id, device_label)?;
+        match target {
+            TransferTarget::User { id } => self.ensure_can_hold(*id, device_id).await?,
+            TransferTarget::Task { id } => self.ensure_task_uses(*id, device_id).await?,
+        }
+        let _guard = self.write.lock().await;
         let lease: Lease = match target {
             TransferTarget::User { id } => {
                 sqlx::query_as(UPSERT_USER_LEASE)
@@ -449,22 +529,26 @@ impl LeaseService {
         Ok(lease)
     }
 
-    /// 联调会话获取多台设备；任何一台被他人占用则整体失败，并返回所有冲突设备
+    /// 联调会话获取多台设备；任何一台被他人占用则整体失败，并返回所有冲突设备。
+    /// 发起人自己已经持有的设备直接转入会话
     pub async fn acquire_for_session(
         &self,
         session_id: Uuid,
+        owner: Uuid,
         source: &str,
         device_ids: &[String],
     ) -> AppResult<Vec<Lease>> {
+        let _guard = self.write.lock().await;
         let conflicts: Vec<(String, String)> = sqlx::query_as(
             "SELECT l.device_id, d.name FROM leases l JOIN devices d ON d.id = l.device_id
              WHERE l.device_id = ANY($1)
                AND (l.expires_at IS NULL OR l.expires_at > now())
-               AND l.session_id IS DISTINCT FROM $2
+               AND l.session_id IS DISTINCT FROM $2 AND l.holder_id IS DISTINCT FROM $3
              ORDER BY d.code",
         )
         .bind(device_ids)
         .bind(session_id)
+        .bind(owner)
         .fetch_all(&self.db)
         .await?;
         if !conflicts.is_empty() {
@@ -487,12 +571,13 @@ impl LeaseService {
                                        THEN leases.acquired_at ELSE now() END,
                     expires_at = NULL
                  WHERE (leases.expires_at IS NOT NULL AND leases.expires_at <= now())
-                    OR leases.session_id = EXCLUDED.session_id
+                    OR leases.session_id = EXCLUDED.session_id OR leases.holder_id = $4
                  RETURNING *",
             )
             .bind(id)
             .bind(session_id)
             .bind(source)
+            .bind(owner)
             .fetch_optional(&mut *tx)
             .await?;
             match lease {
@@ -506,6 +591,7 @@ impl LeaseService {
             }
         }
         tx.commit().await?;
+        self.session_owners.insert(session_id, owner);
         for l in &leases {
             self.changed(&l.device_id, Some(l.clone())).await;
         }
@@ -518,6 +604,7 @@ impl LeaseService {
         session_id: Uuid,
         only: Option<&[String]>,
     ) -> AppResult<()> {
+        let _guard = self.write.lock().await;
         let ids: Vec<String> = sqlx::query_scalar(
             "DELETE FROM leases WHERE session_id = $1 AND ($2::text[] IS NULL OR device_id = ANY($2))
              RETURNING device_id",
@@ -529,6 +616,9 @@ impl LeaseService {
         for id in ids {
             self.changed(&id, None).await;
         }
+        if only.is_none() {
+            self.session_owners.remove(&session_id);
+        }
         Ok(())
     }
 
@@ -539,6 +629,7 @@ impl LeaseService {
         source: &str,
         device_id: &str,
     ) -> AppResult<Lease> {
+        let _guard = self.write.lock().await;
         let lease: Option<Lease> = sqlx::query_as(
             "INSERT INTO leases (device_id, holder_kind, task_id, source, expires_at)
              VALUES ($1, 'task', $2, $3, NULL)
@@ -582,6 +673,7 @@ impl LeaseService {
 
     /// 释放任务持有的全部租约
     pub async fn release_task(&self, task_id: Uuid) -> AppResult<()> {
+        let _guard = self.write.lock().await;
         let ids: Vec<String> =
             sqlx::query_scalar("DELETE FROM leases WHERE task_id = $1 RETURNING device_id")
                 .bind(task_id)
@@ -605,6 +697,7 @@ impl LeaseService {
     /// 处理过期租约。`release = true` 删除（stop_release）；否则只返回一次（stop_only，由调用方停车）。
     pub async fn sweep_expired(&self, release: bool) -> AppResult<Vec<Lease>> {
         if release {
+            let _guard = self.write.lock().await;
             let expired: Vec<Lease> = sqlx::query_as(
                 "DELETE FROM leases WHERE expires_at IS NOT NULL AND expires_at <= now() RETURNING *",
             )
@@ -627,6 +720,45 @@ impl LeaseService {
             self.publish(&l.device_id).await;
         }
         Ok(fresh)
+    }
+
+    /// 以数据库为准校正缓存。写库之后、更新缓存之前请求被中断（客户端断开）时会不一致
+    pub async fn reconcile(&self) -> AppResult<()> {
+        let _guard = self.write.lock().await;
+        let rows: Vec<Lease> = sqlx::query_as("SELECT * FROM leases")
+            .fetch_all(&self.db)
+            .await?;
+        let key = |l: &Lease| {
+            (
+                l.holder_kind,
+                l.holder_id,
+                l.session_id,
+                l.task_id,
+                l.expires_at,
+            )
+        };
+        let gone: Vec<String> = self
+            .cache
+            .iter()
+            .filter(|c| !rows.iter().any(|r| r.device_id == *c.key()))
+            .map(|c| c.key().clone())
+            .collect();
+        for id in gone {
+            tracing::warn!(device = %id, "租约缓存与数据库不一致，已校正");
+            self.changed(&id, None).await;
+        }
+        for r in rows {
+            let same = self
+                .cache
+                .get(&r.device_id)
+                .is_some_and(|c| key(&c) == key(&r));
+            if !same {
+                let id = r.device_id.clone();
+                tracing::warn!(device = %id, "租约缓存与数据库不一致，已校正");
+                self.changed(&id, Some(r)).await;
+            }
+        }
+        Ok(())
     }
 
     /// 释放持有者空闲超过 `idle` 的单机租约

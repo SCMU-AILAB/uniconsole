@@ -90,13 +90,21 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 同时进行的 Argon2 运算上限（每次约占 19 MB 内存和一个 CPU 核）：
+/// 大量登录请求只会排队，不会拖垮实时控制
+static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 pub async fn hash_password_async(password: String) -> anyhow::Result<String> {
+    let _permit = HASHING.acquire().await?;
     tokio::task::spawn_blocking(move || hash_password(&password)).await?
 }
 
 /// `hash = None`（用户不存在 / 尚未设置密码）时仍对一个真实哈希做校验，使响应时间一致，防止账号探测。
 pub async fn verify_password_async(password: String, hash: Option<String>) -> bool {
     static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let Ok(_permit) = HASHING.acquire().await else {
+        return false;
+    };
     tokio::task::spawn_blocking(move || match hash {
         Some(h) => verify_password(&password, &h),
         None => {

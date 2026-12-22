@@ -65,19 +65,21 @@ pub fn code_at(secret: &str, unix_secs: i64) -> Option<String> {
 
 /// 校验验证码，允许前后各一个步长的时钟偏差
 pub fn verify(secret: &str, code: &str, unix_secs: i64) -> bool {
+    matching_step(secret, code, unix_secs).is_some()
+}
+
+/// 校验验证码并返回它对应的时间步。调用方记下用过的最大时间步，同一个验证码就不能再用第二次
+pub fn matching_step(secret: &str, code: &str, unix_secs: i64) -> Option<i64> {
     let code = code.trim().replace(' ', "");
     if code.len() != DIGITS as usize || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let Ok(key) = BASE32_NOPAD.decode(secret.as_bytes()) else {
-        return false;
-    };
+    let key = BASE32_NOPAD.decode(secret.as_bytes()).ok()?;
     let counter = unix_secs / STEP_SECS;
-    (-1..=1).any(|d| {
-        let c = (counter + d) as u64;
+    (counter - 1..=counter + 1).find(|c| {
         format!(
             "{:0width$}",
-            code_for_counter(&key, c),
+            code_for_counter(&key, *c as u64),
             width = DIGITS as usize
         ) == code
     })

@@ -16,7 +16,7 @@ use crate::{
     error::{AppError, AppResult},
     models::{Map, Mission, MissionState, ScheduleEntry},
     protocol::ServerEvent,
-    services::{audit, missions},
+    services::{access, audit, missions},
     state::AppState,
 };
 
@@ -240,11 +240,18 @@ async fn replan(st: &AppState, id: Uuid) {
 }
 
 pub async fn list(State(st): State<AppState>, user: AuthUser) -> AppResult<Json<Vec<Mission>>> {
-    user.require(Perm::ViewDevice)?;
+    let visible = access::visible_devices(&st.db, &user).await?;
     Ok(Json(
-        sqlx::query_as("SELECT * FROM missions ORDER BY updated_at DESC")
-            .fetch_all(&st.db)
-            .await?,
+        sqlx::query_as(
+            "SELECT * FROM missions
+             WHERE $1::text[] IS NULL OR assignee->>'device_id' = ANY($1)
+                OR assignee->>'backup_device_id' = ANY($1) OR created_by = $2
+             ORDER BY updated_at DESC",
+        )
+        .bind(visible)
+        .bind(user.id)
+        .fetch_all(&st.db)
+        .await?,
     ))
 }
 
@@ -253,13 +260,19 @@ pub async fn get(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Mission>> {
-    user.require(Perm::ViewDevice)?;
-    sqlx::query_as("SELECT * FROM missions WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&st.db)
-        .await?
-        .map(Json)
-        .ok_or_else(|| AppError::not_found("任务不存在"))
+    let visible = access::visible_devices(&st.db, &user).await?;
+    sqlx::query_as(
+        "SELECT * FROM missions WHERE id = $1
+           AND ($2::text[] IS NULL OR assignee->>'device_id' = ANY($2)
+                OR assignee->>'backup_device_id' = ANY($2) OR created_by = $3)",
+    )
+    .bind(id)
+    .bind(visible)
+    .bind(user.id)
+    .fetch_optional(&st.db)
+    .await?
+    .map(Json)
+    .ok_or_else(|| AppError::not_found("任务不存在"))
 }
 
 #[derive(Deserialize)]
@@ -273,6 +286,21 @@ pub struct UpsertMission {
     pub completed: Option<i32>,
     #[serde(rename = "loop")]
     pub loop_enabled: Option<bool>,
+}
+
+async fn check_device(st: &AppState, user: &AuthUser, device: Option<String>) -> AppResult<()> {
+    match device {
+        Some(d) => access::require_device(&st.db, user, Perm::EditMaps, &d).await,
+        None => Ok(()),
+    }
+}
+
+/// 任务会自动控制设备：主设备和备用设备都必须是操作者管理的
+async fn check_assignee(st: &AppState, user: &AuthUser, assignee: &Value) -> AppResult<()> {
+    for key in ["device_id", "backup_device_id"] {
+        check_device(st, user, assignee[key].as_str().map(str::to_owned)).await?;
+    }
+    Ok(())
 }
 
 fn validate_mission(m: &UpsertMission) -> AppResult<()> {
@@ -301,6 +329,9 @@ pub async fn create(
     let (Some(name), Some(map_id)) = (req.name, req.map_id) else {
         return Err(AppError::bad_request("name 和 map_id 必填"));
     };
+    if let Some(a) = &req.assignee {
+        check_assignee(&st, &user, a).await?;
+    }
     let m: Mission = sqlx::query_as(
         "INSERT INTO missions (name, map_id, waypoints, schedule, assignee, state, loop_enabled, created_by)
          VALUES ($1, $2, COALESCE($3, '[]'::jsonb), $4, COALESCE($5, '{}'::jsonb), COALESCE($6, 'scheduled'),
@@ -346,6 +377,11 @@ pub async fn update(
         .fetch_optional(&st.db)
         .await?
         .ok_or_else(|| AppError::not_found("任务不存在"))?;
+    // 原来的设备和新指定的设备都要有权限，否则可以借改任务控制别人的设备
+    check_assignee(&st, &user, &before.assignee).await?;
+    if let Some(a) = &req.assignee {
+        check_assignee(&st, &user, a).await?;
+    }
     let m: Mission = sqlx::query_as(
         "UPDATE missions SET name = COALESCE($2, name), map_id = COALESCE($3, map_id),
          waypoints = COALESCE($4, waypoints), schedule = COALESCE($5, schedule),
@@ -392,6 +428,12 @@ pub async fn remove(
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     user.require(Perm::EditMaps)?;
+    let assignee: Option<Value> = sqlx::query_scalar("SELECT assignee FROM missions WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?;
+    let assignee = assignee.ok_or_else(|| AppError::not_found("任务不存在"))?;
+    check_assignee(&st, &user, &assignee).await?;
     st.missions.stop(id, true);
     st.leases.release_task(id).await?;
     sqlx::query(
@@ -432,15 +474,17 @@ pub async fn schedule(
     user: AuthUser,
     Query(q): Query<ScheduleQuery>,
 ) -> AppResult<Json<Vec<ScheduleEntry>>> {
-    user.require(Perm::ViewDevice)?;
+    let visible = access::visible_devices(&st.db, &user).await?;
     let day = q.date.unwrap_or_else(|| missions::local_today(&st));
     let (from, to) = missions::local_day_range(&st, day);
     Ok(Json(
         sqlx::query_as(
-            "SELECT * FROM schedule_entries WHERE starts_at < $2 AND ends_at > $1 ORDER BY starts_at",
+            "SELECT * FROM schedule_entries WHERE NOT cancelled AND starts_at < $2 AND ends_at > $1
+               AND ($3::text[] IS NULL OR device_id = ANY($3)) ORDER BY starts_at",
         )
         .bind(from)
         .bind(to)
+        .bind(visible)
         .fetch_all(&st.db)
         .await?,
     ))
@@ -456,7 +500,7 @@ pub struct NewEntry {
     pub mission_id: Option<Uuid>,
 }
 
-/// POST /schedule：手动排期（调度器上线前由人工维护）
+/// POST /schedule：手动排期。`kind = run` 且带 `mission_id` 时，到点会启动该任务
 pub async fn add_schedule(
     State(st): State<AppState>,
     user: AuthUser,
@@ -470,6 +514,7 @@ pub async fn add_schedule(
     if !matches!(kind.as_str(), "run" | "charge" | "other") {
         return Err(AppError::bad_request("kind 只能是 run、charge、other"));
     }
+    check_device(&st, &user, Some(e.device_id.clone())).await?;
     let row: ScheduleEntry = sqlx::query_as(
         "INSERT INTO schedule_entries (device_id, starts_at, ends_at, label, kind, mission_id)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
@@ -493,13 +538,23 @@ pub async fn delete_schedule(
     Path(id): Path<i64>,
 ) -> AppResult<StatusCode> {
     user.require(Perm::EditMaps)?;
-    let res = sqlx::query("DELETE FROM schedule_entries WHERE id = $1")
+    let device = sqlx::query_scalar(
+        "SELECT device_id FROM schedule_entries WHERE id = $1 AND NOT cancelled",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(|| AppError::not_found("排期不存在"))?;
+    check_device(&st, &user, device).await?;
+    // 自动排期只标记为取消，重新生成时才不会又出现
+    sqlx::query("UPDATE schedule_entries SET cancelled = TRUE WHERE id = $1 AND auto")
         .bind(id)
         .execute(&st.db)
         .await?;
-    if res.rows_affected() == 0 {
-        return Err(AppError::not_found("排期不存在"));
-    }
+    sqlx::query("DELETE FROM schedule_entries WHERE id = $1 AND NOT auto")
+        .bind(id)
+        .execute(&st.db)
+        .await?;
     st.hub
         .publish(ServerEvent::changed("schedule", None::<String>));
     Ok(StatusCode::NO_CONTENT)

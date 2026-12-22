@@ -174,6 +174,8 @@ pub struct DeviceView {
     pub uptime_secs: Option<i64>,
     /// 单机急停中（全局急停时也为 true）
     pub estop: bool,
+    /// 触发急停的人；设备本地触发时为「设备」
+    pub estop_by: Option<String>,
     pub lease: Option<Lease>,
     /// 当前持有控制权的成员（lease.holder_kind == user 时）
     pub user_id: Option<Uuid>,

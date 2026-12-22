@@ -38,8 +38,8 @@ pub enum MotionMode {
     Recovery,
 }
 
-/// 不让机器人运动的技能（播报等）：不需要控制权，急停中也可以执行
-pub const NON_MOTION_ACTIONS: &[&str] = &["say"];
+/// 不让机器人运动的技能（播报、停止类）：不需要控制权，急停中也可以执行
+pub const NON_MOTION_ACTIONS: &[&str] = &["say", "stop", "stop_move", "damp"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -90,6 +90,18 @@ impl Command {
         }
     }
 
+    /// 让机器人停下的指令：走优先通道，并作废排在它前面还没发出的运动指令
+    pub fn is_halt(&self) -> bool {
+        match self {
+            Command::Stop | Command::Estop { drill: false } => true,
+            Command::SetMode { mode } => *mode == MotionMode::Damp,
+            Command::Action { name, .. } => {
+                matches!(name.as_str(), "stop" | "stop_move" | "damp")
+            }
+            _ => false,
+        }
+    }
+
     /// 按安全策略限幅
     pub fn clamp(&mut self, max_speed: f32, max_yaw_rate: f32) {
         if let Command::Move { vx, vy, wz } = self {
@@ -111,11 +123,11 @@ pub struct Pose {
 }
 
 /// 遥测帧，字段对齐 HANDOFF §6 Telemetry。
-/// `joint_temps` 顺序：[FL, FR, RL, RR] × [hip, thigh, calf]
+/// `joint_temps`：四足顺序为 [FL, FR, RL, RR] × [hip, thigh, calf]；其他构型每组关节数不限
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Telemetry {
     pub ts: DateTime<Utc>,
-    /// 后端拿不到电量时为空
+    /// 机器人拿不到电量时为空
     #[serde(default)]
     pub battery: Option<f32>,
     #[serde(default)]
@@ -131,13 +143,14 @@ pub struct Telemetry {
     #[serde(default)]
     pub yaw: f32,
     #[serde(default)]
-    pub joint_temps: Vec<[f32; 3]>,
+    pub joint_temps: Vec<Vec<f32>>,
     #[serde(default)]
     pub foot_forces: Vec<f32>,
+    /// 机器人未上报时为空（不要当成 0）
     #[serde(default)]
-    pub voltage: f32,
+    pub voltage: Option<f32>,
     #[serde(default)]
-    pub current: f32,
+    pub current: Option<f32>,
     #[serde(default)]
     pub pose: Option<Pose>,
     #[serde(default)]
@@ -177,6 +190,12 @@ pub enum RobotToServer {
         /// 传感器描述 {lidar, cameras[], topics[]}，存入 devices.meta.sensors
         #[serde(default)]
         sensors: Option<Value>,
+        /// 连接时机器人是否已锁在急停里；服务器据此对账（见 services::estop）
+        #[serde(default)]
+        estop: bool,
+        /// 急停来源：`server`，或本地来源（`local_api`、`remote` …）
+        #[serde(default)]
+        estop_source: Option<String>,
     },
     Telemetry(Telemetry),
     /// 机器人自身状态变化（任务中 / 充电 / 位置描述）
@@ -191,7 +210,8 @@ pub enum RobotToServer {
         #[serde(default)]
         error: Option<String>,
     },
-    /// 机器人侧检测到的事件（跌倒、碰撞、急停按钮…）
+    /// 机器人侧检测到的事件（跌倒、碰撞…）。
+    /// `estop` / `estop_released` 会同步服务器的急停状态，`stop_failed` 表示停止没有被硬件执行
     Event {
         level: String,
         code: String,
@@ -223,12 +243,19 @@ pub enum ServerToRobot {
     Welcome {
         protocol: u32,
         server_time: DateTime<Utc>,
-        /// 全局急停中：机器人必须保持停止
+        /// 急停中：机器人必须保持停止。false 不代表解锁，解除只通过 `release_estop` 指令
         estop: bool,
         telemetry_hz: u32,
         max_speed_mps: f32,
         max_yaw_rate: f32,
         /// 与服务器断联后的动作：stop | down | dock
+        lost_link_action: String,
+        heartbeat_timeout_ms: u64,
+    },
+    /// 安全策略或限速区变化：字段含义同 welcome
+    Policy {
+        max_speed_mps: f32,
+        max_yaw_rate: f32,
         lost_link_action: String,
         heartbeat_timeout_ms: u64,
     },
@@ -282,6 +309,12 @@ pub enum ClientToServer {
     },
     Stop {
         device_id: String,
+    },
+    /// 触发急停（只能触发，解除走 REST）。`device_id` 为空 = 全局急停。
+    /// 已建立的连接不需要再查库，数据库故障时仍然可用；处理完回 `estop_result`
+    Estop {
+        #[serde(default)]
+        device_id: Option<String>,
     },
     /// 开关某台设备的点云二进制流（默认关闭，数据量较大）
     Pointcloud {
@@ -381,11 +414,28 @@ pub enum ServerEvent {
     Pong {
         nonce: u64,
     },
-    /// 上行消息处理失败（code 同 REST 错误码，如 estop_active、forbidden）
+    /// 上行消息处理失败（code 同 REST 错误码，如 estop_active、forbidden）。
+    /// `request` 是出错的上行消息类型（move、stop、webrtc_offer…），前端据此决定影响范围
     Error {
         code: String,
         message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
+    /// 上行 `estop` 的结果，只回给发起的连接
+    EstopResult {
+        device_id: Option<String>,
+        /// 机器人确认已执行的设备
+        confirmed: Vec<String>,
+        /// 没有确认的设备（离线、超时或执行失败）：不能当作已经停下
+        unconfirmed: Vec<String>,
+    },
+    /// 事件积压被丢弃：前端应重新拉取列表数据
+    Resync,
     /// 外部服务（智能体）推给某个成员的消息，原样转发（`payload` 自带 `type`，如 agent_message）
     Forward {
         member_id: Uuid,
@@ -423,7 +473,6 @@ impl ServerEvent {
         }
     }
 
-    /// 用于按订阅过滤；None 表示所有已认证客户端都应收到
     /// 只发给某一条前端连接的事件（WebRTC 信令）
     pub fn target_conn(&self) -> Option<Uuid> {
         match self {
@@ -434,6 +483,7 @@ impl ServerEvent {
         }
     }
 
+    /// 用于按订阅过滤；None 表示所有已认证客户端都应收到
     pub fn device_id(&self) -> Option<&str> {
         match self {
             ServerEvent::Telemetry { device_id, .. }
@@ -452,6 +502,8 @@ impl ServerEvent {
             ServerEvent::Pong { .. }
             | ServerEvent::Forward { .. }
             | ServerEvent::Error { .. }
+            | ServerEvent::EstopResult { .. }
+            | ServerEvent::Resync
             | ServerEvent::Changed { .. }
             | ServerEvent::Notice { .. } => None,
         }
@@ -526,6 +578,56 @@ mod tests {
             }
             .is_motion()
         );
+    }
+
+    #[test]
+    fn halt_classification() {
+        let act = |n: &str| Command::Action {
+            name: n.into(),
+            params: Value::Null,
+        };
+        for c in [
+            Command::Stop,
+            Command::Estop { drill: false },
+            Command::SetMode {
+                mode: MotionMode::Damp,
+            },
+            act("stop"),
+            act("damp"),
+        ] {
+            assert!(c.is_halt() && !c.is_motion(), "{c:?}");
+        }
+        for c in [
+            Command::Estop { drill: true },
+            Command::ReleaseEstop,
+            act("say"),
+            act("hello"),
+        ] {
+            assert!(!c.is_halt(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn telemetry_missing_power_is_null_and_legs_vary() {
+        let raw = r#"{"type":"telemetry","ts":"2026-11-02T06:00:00Z","joint_temps":[[41,44],[40,43,45,50]]}"#;
+        let RobotToServer::Telemetry(t) = serde_json::from_str(raw).unwrap() else {
+            panic!()
+        };
+        assert_eq!((t.voltage, t.current), (None, None));
+        assert_eq!(t.max_motor_temp(), Some(50.0));
+    }
+
+    #[test]
+    fn hello_estop_defaults_for_old_agents() {
+        let raw = r#"{"type":"hello","protocol":1}"#;
+        assert!(matches!(
+            serde_json::from_str::<RobotToServer>(raw).unwrap(),
+            RobotToServer::Hello {
+                estop: false,
+                estop_source: None,
+                ..
+            }
+        ));
     }
 
     #[test]

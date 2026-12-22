@@ -5,13 +5,23 @@
 //! - `whitelist` 允许区：该地图上有适用的允许区、而设备不在任何一个里面时，同样停止并告警；
 //! - `slow` 限速区：在区内时运动指令的速度上限取 `rule` 里的数字（如「限速 0.3 m/s」，缺省 0.3）。
 //!
-//! 只在「进入违规」这一刻停车和告警一次；操作者可以继续操控把设备开出来（离开时记一条事件）。
+//! 进入违规时停车并告警一次，之后：
+//! - 摇杆必须先回中（或松开 0.3 秒）才能继续，避免一直推着杆又开进去；
+//! - 只能低速遥控开出来，导航、技能等自动动作被拒绝。
+//!
 //! `scope`：含「全部」或为空时适用所有设备，否则文本里出现设备的 id / 名称 / 编号才适用。
+//!
 //! `schedule`：「全天 / 始终」或空为一直生效；「22:00–06:00」这类时段（可跨零点）按排期时区解释；无法识别时一直生效。
+//!
+//! 遥测里没有 `map_id` 的设备（目前的 Go2）无法判断位置，围栏对它**不生效**，
+//! `GET /safety` 的 `zones_unsupported` 会列出这些设备。
 //!
 //! 围栏同时下发给机器人（`zones` 消息），供机器人端以后在本地执行。
 
-use std::sync::RwLock;
+use std::{
+    sync::RwLock,
+    time::{Duration, Instant},
+};
 
 use chrono::{FixedOffset, NaiveTime, Utc};
 use dashmap::DashMap;
@@ -20,6 +30,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
+    error::{AppError, AppResult},
     models::{Zone, ZoneType},
     protocol::{Command, ServerToRobot, Telemetry},
     services::{
@@ -192,11 +203,18 @@ pub fn judge(
     v
 }
 
+/// 违规期间遥控开出的速度上限（m/s）
+const EXIT_SPEED: f32 = 0.3;
+/// 与机器人端看门狗一致：这么久没有 move 视为已松开摇杆
+const NEUTRAL_GAP: Duration = Duration::from_millis(300);
+
 #[derive(Default)]
 pub struct Geofence {
     zones: RwLock<Vec<ZoneRule>>,
     /// 设备 → 上一次的判定
     state: DashMap<String, Verdict>,
+    /// 刚进入违规、等摇杆回中的设备 → 最近一次非零 move
+    hold: DashMap<String, Instant>,
     /// 设备 → (名称, 编号)，用于匹配 scope
     labels: DashMap<String, (String, String)>,
 }
@@ -214,7 +232,19 @@ impl Geofence {
             .await?;
         *self.zones.write().expect("zones lock") =
             zones.iter().filter_map(ZoneRule::from_zone).collect();
-        self.labels.clear();
+        self.reload_labels(db).await
+    }
+
+    /// 设备新增、改名后调用
+    pub async fn reload_labels(&self, db: &PgPool) -> anyhow::Result<()> {
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT id, name, code FROM devices")
+                .fetch_all(db)
+                .await?;
+        self.labels.retain(|id, _| rows.iter().any(|r| r.0 == *id));
+        for (id, name, code) in rows {
+            self.labels.insert(id, (name, code));
+        }
         Ok(())
     }
 
@@ -240,34 +270,64 @@ impl Geofence {
         let _ = st.hub.send_raw(device_id, ServerToRobot::Zones { zones });
     }
 
-    /// 当前限速区的速度上限（指令限幅用）
+    /// 当前的速度上限：限速区，或违规期间的开出速度
     pub fn speed_cap(&self, device_id: &str) -> Option<f32> {
-        self.state.get(device_id).and_then(|v| v.speed_cap)
+        let v = self.state.get(device_id)?;
+        if v.violation.is_some() {
+            return Some(v.speed_cap.map_or(EXIT_SPEED, |c| c.min(EXIT_SPEED)));
+        }
+        v.speed_cap
+    }
+
+    /// 违规期间哪些运动指令可以执行
+    pub fn check_motion(&self, device_id: &str, cmd: &Command) -> AppResult<()> {
+        let violation = self
+            .state
+            .get(device_id)
+            .and_then(|v| v.violation.as_ref().map(|(_, text)| text.clone()));
+        let Some(text) = violation else {
+            return Ok(());
+        };
+        match cmd {
+            Command::Move { vx, vy, wz } => {
+                let neutral = *vx == 0.0 && *vy == 0.0 && *wz == 0.0;
+                if let Some(mut last) = self.hold.get_mut(device_id) {
+                    if !neutral && last.elapsed() < NEUTRAL_GAP {
+                        *last = Instant::now();
+                        return Err(AppError::conflict(format!(
+                            "{text}：请先松开摇杆，再低速开出"
+                        )));
+                    }
+                    drop(last);
+                    self.hold.remove(device_id);
+                }
+                Ok(())
+            }
+            Command::Action { .. } => Err(AppError::conflict(format!(
+                "{text}：只能低速遥控开出，不能执行自动动作"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// 是否存在启用的围栏
+    pub fn has_zones(&self) -> bool {
+        !self.zones.read().expect("zones lock").is_empty()
     }
 
     pub fn forget(&self, device_id: &str) {
         self.state.remove(device_id);
+        self.hold.remove(device_id);
     }
 
-    /// 每帧遥测调用；只在判定变化时做事
-    pub async fn on_telemetry(&self, st: &AppState, device_id: &str, t: &Telemetry) {
+    /// 每帧遥测调用。只读内存、不等待，不会拖住机器人的读循环
+    pub fn on_telemetry(&self, st: &AppState, device_id: &str, t: &Telemetry) {
         let (Some(pose), Some(map_id)) = (&t.pose, &t.map_id) else {
+            // 定位丢失时保留上一次的判定：限速和违规状态不能因为丢定位而解除
             return;
         };
-        if self.zones.read().expect("zones lock").is_empty() && !self.state.contains_key(device_id)
-        {
+        if !self.has_zones() && !self.state.contains_key(device_id) {
             return;
-        }
-        if !self.labels.contains_key(device_id) {
-            let row: Option<(String, String)> =
-                sqlx::query_as("SELECT name, code FROM devices WHERE id = $1")
-                    .bind(device_id)
-                    .fetch_optional(&st.db)
-                    .await
-                    .ok()
-                    .flatten();
-            self.labels
-                .insert(device_id.to_owned(), row.unwrap_or_default());
         }
         let (name, code) = self
             .labels
@@ -291,10 +351,20 @@ impl Geofence {
                 now,
             )
         };
+        let entered = verdict.violation.is_some();
         let before = self.state.insert(device_id.to_owned(), verdict.clone());
         let was = before.as_ref().and_then(|v| v.violation.clone());
-        if was.as_ref().map(|v| v.0) == verdict.violation.as_ref().map(|v| v.0) {
+        let cap_before = before.as_ref().and_then(|v| v.speed_cap);
+        let changed = was.as_ref().map(|v| v.0) != verdict.violation.as_ref().map(|v| v.0);
+        if changed || cap_before != verdict.speed_cap {
+            // 导航、技能由机器人自己控制速度：上限变化要同步过去
+            control::push_policy(st, device_id);
+        }
+        if !changed {
             return;
+        }
+        if entered {
+            self.hold.insert(device_id.to_owned(), Instant::now());
         }
         // 违规处理要发指令、写库：放到独立任务，不阻塞机器人读循环
         let (st, device) = (st.clone(), device_id.to_owned());
@@ -442,6 +512,39 @@ mod tests {
             .violation
             .is_none()
         );
+    }
+
+    #[test]
+    fn violation_needs_neutral_then_slow_exit() {
+        let g = Geofence::default();
+        let push = Command::Move {
+            vx: 1.0,
+            vy: 0.0,
+            wz: 0.0,
+        };
+        let zero = Command::Move {
+            vx: 0.0,
+            vy: 0.0,
+            wz: 0.0,
+        };
+        assert!(g.check_motion("a", &push).is_ok());
+        g.state.insert(
+            "a".into(),
+            Verdict {
+                violation: Some((Uuid::nil(), "进入禁入区「z」".into())),
+                speed_cap: None,
+            },
+        );
+        g.hold.insert("a".into(), Instant::now());
+        assert!(g.check_motion("a", &push).is_err(), "一直推着杆不能继续");
+        assert!(g.check_motion("a", &zero).is_ok());
+        assert!(g.check_motion("a", &push).is_ok(), "回中后可以开出");
+        assert_eq!(g.speed_cap("a"), Some(EXIT_SPEED));
+        let nav = Command::Action {
+            name: "navigate_to".into(),
+            params: Value::Null,
+        };
+        assert!(g.check_motion("a", &nav).is_err());
     }
 
     #[test]

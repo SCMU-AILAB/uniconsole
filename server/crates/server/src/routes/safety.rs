@@ -1,5 +1,4 @@
 //! 安全策略（Safety.dc.html）：全局急停、急停演练、策略开关、电子围栏。
-//! TODO：围栏下发到机器人端做本地判定（目前只存储）。
 
 use axum::{
     Json,
@@ -18,37 +17,63 @@ use crate::{
     models::{Zone, ZoneType},
     protocol::{Command, ServerEvent},
     services::{
-        audit,
-        control::{self, Actor},
+        access, audit,
+        control::{self, Actor, GlobalEstopResult},
         safety::Policies,
     },
     state::AppState,
 };
 
-pub async fn get(State(st): State<AppState>, _user: AuthUser) -> AppResult<Json<Value>> {
-    let (estop_by, estop_at, last_drill_at): (
-        Option<String>,
-        Option<DateTime<Utc>>,
-        Option<DateTime<Utc>>,
-    ) = sqlx::query_as(
-        "SELECT m.name, s.estop_at, s.last_drill_at
-         FROM safety_state s LEFT JOIN members m ON m.id = s.estop_by WHERE s.id = 1",
-    )
-    .fetch_one(&st.db)
-    .await?;
+pub async fn get(State(st): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
+    let last_drill_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT last_drill_at FROM safety_state WHERE id = 1")
+            .fetch_one(&st.db)
+            .await?;
     let zones: i64 = sqlx::query_scalar("SELECT count(*) FROM zones WHERE enabled")
         .fetch_one(&st.db)
         .await?;
-    let global = st.safety.is_global_estop();
+    // 围栏按地图坐标判断；不上报地图位置的设备不受围栏约束，必须让人看到
+    let visible = access::visible_devices(&st.db, &user).await?;
+    let mut unsupported: Vec<String> = Vec::new();
+    if zones > 0 {
+        unsupported = st
+            .hub
+            .online_ids()
+            .into_iter()
+            .filter(|id| visible.as_ref().is_none_or(|v| v.contains(id)))
+            .filter(|id| {
+                st.hub
+                    .live(id)
+                    .telemetry
+                    .is_none_or(|t| t.pose.is_none() || t.map_id.is_none())
+            })
+            .collect();
+        unsupported.sort();
+    }
+    let global = st.estop.global();
     Ok(Json(json!({
-        "global_estop": global,
-        "estop_by": if global { estop_by } else { None },
-        "estop_at": if global { estop_at } else { None },
+        "global_estop": global.is_some(),
+        "estop_by": global.as_ref().map(|g| &g.by),
+        "estop_at": global.as_ref().map(|g| g.at),
         "last_drill_at": last_drill_at,
         "active_zones": zones,
+        "zones_unsupported": unsupported,
         "policies": st.safety.policies(),
+        "ineffective_policies": INEFFECTIVE_POLICIES,
     })))
 }
+
+/// 已经能保存、但还没有任何执行逻辑的策略项。前端据此标注「未生效」，避免让人以为受到保护
+const INEFFECTIVE_POLICIES: [&str; 8] = [
+    "auto_dock",
+    "dock_threshold",
+    "stop_near_people",
+    "min_distance",
+    "fall_detection",
+    "collision_detection",
+    "cliff_detection",
+    "hardware_remotes",
+];
 
 pub async fn update_policies(
     State(st): State<AppState>,
@@ -63,6 +88,9 @@ pub async fn update_policies(
         .map(|m| m.keys().map(String::as_str).collect())
         .unwrap_or_default();
     if p != before {
+        for id in st.hub.online_ids() {
+            control::push_policy(&st, &id);
+        }
         audit::record(
             &st,
             &user,
@@ -83,13 +111,19 @@ pub struct EstopReq {
     pub active: bool,
 }
 
+/// POST /safety/estop：全局急停 / 解除。返回哪些设备确认了、哪些没有
 pub async fn global_estop(
     State(st): State<AppState>,
     user: AuthUser,
     Json(req): Json<EstopReq>,
-) -> AppResult<Json<Value>> {
-    control::set_global_estop(&st, &user, req.active).await?;
-    Ok(Json(json!({ "global_estop": req.active })))
+) -> AppResult<Json<GlobalEstopResult>> {
+    let r = if req.active {
+        access::require_estop(&st.db, &user, None).await?;
+        control::trigger_global_estop(&st, &user).await
+    } else {
+        control::release_global_estop(&st, &user).await?
+    };
+    Ok(Json(r))
 }
 
 /// POST /safety/drill：急停演练。给每台在线设备下发「演练急停」并测量回执耗时，设备不会真的停机。

@@ -15,6 +15,7 @@ use crate::{
     error::{AppError, AppResult},
     extract::ClientInfo,
     models::{SessionKind, SessionRow},
+    realtime::Kick,
     services::{audit, sessions},
     state::AppState,
 };
@@ -73,6 +74,11 @@ async fn revoke(st: &AppState, member: Uuid, id: Uuid, kind: SessionKind) -> App
     if res.rows_affected() == 0 {
         return Err(AppError::not_found("记录不存在或已失效"));
     }
+    st.hub.kick_user(Kick {
+        member_id: member,
+        session_id: Some(id),
+        except: None,
+    });
     Ok(())
 }
 
@@ -234,6 +240,7 @@ pub async fn verify_2fa(
             .fetch_one(&st.db)
             .await?;
     let pending = pending.ok_or_else(|| AppError::conflict("请先调用 /me/2fa/enable"))?;
+    st.login_limiter.attempt(&format!("2fa|{}", user.id))?;
     if !totp::verify(&pending, &req.code, Utc::now().timestamp()) {
         return Err(AppError::TwoFactorInvalid);
     }
@@ -269,9 +276,12 @@ pub async fn disable_2fa(
             .await?
             .flatten();
     let secret = secret.ok_or_else(|| AppError::conflict("二次验证未开启"))?;
-    if !totp::verify(&secret, &req.code, Utc::now().timestamp()) {
+    let key = format!("2fa|{}", user.id);
+    st.login_limiter.attempt(&key)?;
+    if !st.login_limiter.verify_totp(user.id, &secret, &req.code) {
         return Err(AppError::TwoFactorInvalid);
     }
+    st.login_limiter.reset(&key);
     sqlx::query(
         "UPDATE members SET totp_secret = NULL, totp_pending = NULL, two_factor = FALSE WHERE id = $1",
     )
