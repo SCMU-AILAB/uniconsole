@@ -106,6 +106,13 @@ abstract interface class AlertRepository {
 
   Stream<List<NotifyChannel>> watchChannels();
 
+  /// 新增 / 删除通知渠道（`PUT /alert-channels`，仅平台管理员）。
+  Future<void> addChannel(NotifyChannelDraft draft);
+  Future<void> removeChannel(String name);
+
+  /// 给渠道发一条测试消息（`POST /alert-channels/test`），失败时抛出原因。
+  Future<void> testChannel(String name);
+
   Stream<OnCallRoster> watchRoster();
 }
 
@@ -119,6 +126,12 @@ abstract interface class MissionRepository {
   /// 建好的地图（Missions.dc.html 顶部地图切换）。
   Stream<List<SiteMap>> watchMaps();
 
+  /// 登记地图（`POST /maps`）。
+  Future<void> addMap(MapDraft draft);
+
+  /// 删除地图；还有任务或围栏在用时失败。
+  Future<void> deleteMap(String mapId);
+
   /// `GET /missions`。
   Stream<List<Mission>> watchMissions();
 
@@ -127,6 +140,9 @@ abstract interface class MissionRepository {
 
   /// `POST /missions`，返回新任务 id。
   Future<String> addMission(String name, String mapId);
+
+  /// 删除任务；正在执行时先停下设备。
+  Future<void> deleteMission(String missionId);
 
   /// `PATCH /missions/{id} {state}`。
   Future<void> setState(String missionId, MissionState state);
@@ -236,6 +252,15 @@ abstract interface class FleetRepository {
   });
 
   Future<void> setFormation(String sessionId, Formation formation);
+
+  /// 替换动作编排（`PATCH /fleet-sessions/{id} {timeline}`）。
+  Future<void> setTimeline(String sessionId, List<TrackAction> timeline);
+
+  /// 按编排让设备动起来（`POST /fleet-sessions/{id}/play`，仅发起人）。
+  Future<void> play(String sessionId);
+
+  /// 中止编排，所有设备停下。
+  Future<void> stopPlay(String sessionId);
 
   /// 全局急停解除后恢复会话（`PATCH {paused: false}`）。
   Future<void> resume(String sessionId);

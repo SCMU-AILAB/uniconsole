@@ -21,6 +21,20 @@ class DeviceSkillControl {
   final String interaction;
 }
 
+/// 设备上报的技能（`meta.skills`）。
+@immutable
+class DeviceSkill {
+  const DeviceSkill(this.name, this.label);
+
+  final String name;
+
+  /// 给人看的说明，如「打招呼」。
+  final String label;
+
+  /// 必须带参数才能执行，不能直接放进动作编排。
+  bool get needsParams => const {'navigate_to', 'say'}.contains(name);
+}
+
 enum DeviceStatus {
   online('在线'),
   busy('任务中'),
@@ -69,6 +83,7 @@ class Device {
     this.uptime,
     this.capabilities,
     this.skillControls = const [],
+    this.skills = const [],
   });
 
   final String id;
@@ -81,6 +96,7 @@ class Device {
   /// Null when the backend has no capability metadata for this device.
   final Set<String>? capabilities;
   final List<DeviceSkillControl> skillControls;
+  final List<DeviceSkill> skills;
 
   bool get supportsMove => capabilities?.contains('move') ?? true;
 
@@ -135,6 +151,7 @@ class Device {
     uptime: uptime ?? this.uptime,
     capabilities: capabilities,
     skillControls: skillControls,
+    skills: skills,
   );
 }
 

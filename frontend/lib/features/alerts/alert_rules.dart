@@ -7,6 +7,7 @@ import '../../data/models/models.dart';
 import '../../data/providers.dart';
 import '../common/notice.dart';
 import 'alert_widgets.dart';
+import 'channel_dialogs.dart';
 
 /// 告警规则（Alerts.dc.html 右栏）：名称 + 条件说明 + 开关。
 class AlertRulesCard extends ConsumerWidget {
@@ -46,10 +47,25 @@ class NotifyChannelsCard extends ConsumerWidget {
     final roster = ref.watch(onCallRosterProvider).value;
     String name(String? id) =>
         id == null ? '未设置' : ref.watch(memberNameProvider(id)) ?? id;
+    // 渠道里有群机器人密钥和邮箱，只有平台管理员能改。
+    final admin =
+        ref.watch(currentUserProvider).value?.role == MemberRole.admin;
     return _ListCard(
       title: '通知渠道',
+      trailing: admin
+          ? AppIconButton(
+              icon: AppIcons.plus,
+              label: '添加通知渠道',
+              onPressed: () => showAddChannel(context, ref),
+            )
+          : null,
       rows: [
-        for (final ch in channels) _CardRow(title: ch.name, value: ch.level),
+        for (final ch in channels)
+          _CardRow(
+            title: ch.name,
+            value: ch.level,
+            trailing: admin ? ChannelMenu(channel: ch) : null,
+          ),
         if (roster != null)
           _CardRow(
             title: '本周值班',
@@ -77,9 +93,10 @@ class _CardRow {
 
 /// 标题 + 分割线分隔的行（设计稿右栏卡片）。
 class _ListCard extends StatelessWidget {
-  const _ListCard({required this.title, required this.rows});
+  const _ListCard({required this.title, required this.rows, this.trailing});
 
   final String title;
+  final Widget? trailing;
   final List<_CardRow> rows;
 
   @override
@@ -88,6 +105,7 @@ class _ListCard extends StatelessWidget {
     final t = context.type;
     return AppCard(
       title: title,
+      trailing: trailing,
       gap: AppSpacing.x2,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

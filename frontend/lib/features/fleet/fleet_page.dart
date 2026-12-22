@@ -13,6 +13,7 @@ import '../../data/models/models.dart';
 import '../../data/providers.dart';
 import '../common/estop.dart';
 import '../common/notice.dart';
+import 'choreography_editor.dart';
 import 'fleet_widgets.dart';
 
 /// 同步指令（Fleet.dc.html「同步指令」）。
@@ -184,6 +185,41 @@ class FleetActions {
       }
     });
   }
+
+  Future<void> editTimeline(BuildContext context) async {
+    final s = ref.read(fleetSessionProvider(sessionId));
+    if (s == null) return;
+    final items = await showChoreographyEditor(context, s);
+    if (items == null) return;
+    await _guard(() async {
+      await ref.read(fleetRepositoryProvider).setTimeline(sessionId, items);
+      _ui.dismiss();
+    });
+  }
+
+  /// 按编排让设备动起来：会真的移动，先确认。
+  Future<void> play(BuildContext context) async {
+    final s = ref.read(fleetSessionProvider(sessionId));
+    if (s == null) return;
+    final n = {
+      for (final a in s.timeline)
+        if (s.deviceIds.contains(a.deviceId)) a.deviceId,
+    }.length;
+    final ok = await confirmAction(
+      context,
+      title: '执行动作编排？',
+      message: '$n 台设备会立即按编排动作。请确认周围没有人和障碍物，按空格键可以全体急停。',
+      confirmLabel: '开始执行',
+    );
+    if (!ok) return;
+    await _guard(() async {
+      await ref.read(fleetRepositoryProvider).play(sessionId);
+      _ui.dismiss();
+    });
+  }
+
+  Future<void> stopPlay() =>
+      _guard(() => ref.read(fleetRepositoryProvider).stopPlay(sessionId));
 
   /// 全体急停：任何人都可以触发（§8.1），不需要会话权限。只触发、不解除。
   Future<void> triggerEstop() async {
@@ -369,7 +405,16 @@ class _SessionPageState extends ConsumerState<_SessionPage> {
       estop: estops.isNotEmpty,
       actions: actions,
     );
-    final timeline = ChoreographyCard(session: s);
+    final timeline = ChoreographyCard(
+      session: s,
+      canOperate: canOperate,
+      // 编排以发起人的控制权执行，其他管理员只能编辑和中止。
+      canPlay:
+          s.initiatorId == ref.watch(currentUserProvider).value?.id &&
+          !s.paused &&
+          estops.isEmpty,
+      actions: actions,
+    );
     final participants = ParticipantsCard(
       session: s,
       canOperate: canOperate,

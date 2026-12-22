@@ -11,6 +11,7 @@ import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
 import '../common/notice.dart';
+import 'choreography_editor.dart';
 import 'fleet_page.dart';
 
 /// 按预设发起联调（侧边栏「联调预设」与空状态页共用）：成功后进入会话页，
@@ -642,9 +643,18 @@ class _SyncCommandsCardState extends ConsumerState<SyncCommandsCard> {
 // ---- 动作编排时间轴 ----
 
 class ChoreographyCard extends ConsumerStatefulWidget {
-  const ChoreographyCard({super.key, required this.session});
+  const ChoreographyCard({
+    super.key,
+    required this.session,
+    required this.canOperate,
+    required this.canPlay,
+    required this.actions,
+  });
 
   final FleetSession session;
+  final bool canOperate;
+  final bool canPlay;
+  final FleetActions actions;
 
   @override
   ConsumerState<ChoreographyCard> createState() => _ChoreographyCardState();
@@ -662,6 +672,36 @@ class _ChoreographyCardState extends ConsumerState<ChoreographyCard>
         ? 0
         : 5200 / widget.session.timelineLength.inMilliseconds,
   );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.session.playing) _follow();
+  }
+
+  @override
+  void didUpdateWidget(ChoreographyCard old) {
+    super.didUpdateWidget(old);
+    final was = old.session, now = widget.session;
+    _play.duration = now.timelineLength;
+    if (now.playbackStartedAt == was.playbackStartedAt) return;
+    if (now.playing) {
+      _follow();
+    } else {
+      _play.value = 0;
+    }
+  }
+
+  /// 设备正在执行：播放头跟着服务端的开始时刻走。
+  void _follow() {
+    final s = widget.session;
+    final total = s.timelineLength.inMilliseconds;
+    if (total == 0) return;
+    final passed = DateTime.now().difference(s.playbackStartedAt!);
+    _play.duration = s.timelineLength;
+    _play.value = (passed.inMilliseconds / total).clamp(0.0, 1.0);
+    _play.forward();
+  }
 
   @override
   void dispose() {
@@ -712,7 +752,7 @@ class _ChoreographyCardState extends ConsumerState<ChoreographyCard>
                 TimelineSegment(
                   a.start.inMilliseconds / total,
                   a.end.inMilliseconds / total,
-                  label: a.action,
+                  label: skillLabel(devices[id], a),
                   tone: tone(a.kind),
                 ),
           ],
@@ -720,6 +760,35 @@ class _ChoreographyCardState extends ConsumerState<ChoreographyCard>
     ];
 
     final empty = tracks.isEmpty || total == 0;
+    final buttons = !widget.canOperate || tracks.isEmpty
+        ? null
+        : Padding(
+            padding: const EdgeInsets.only(top: AppSpacing.x3),
+            child: Wrap(
+              spacing: AppSpacing.x2,
+              runSpacing: AppSpacing.x2,
+              children: [
+                if (s.playing)
+                  DestructiveButton(
+                    label: '停止执行',
+                    onPressed: widget.actions.stopPlay,
+                  )
+                else ...[
+                  SecondaryButton(
+                    label: '编辑编排',
+                    onPressed: () => widget.actions.editTimeline(context),
+                  ),
+                  if (!empty)
+                    PrimaryButton(
+                      label: '执行编排',
+                      onPressed: widget.canPlay
+                          ? () => widget.actions.play(context)
+                          : null,
+                    ),
+                ],
+              ],
+            ),
+          );
     return AppCard(
       title: '动作编排时间轴',
       trailing: AnimatedBuilder(
@@ -733,7 +802,7 @@ class _ChoreographyCardState extends ConsumerState<ChoreographyCard>
               style: IconButtonStyle.circle,
               size: 30,
               iconSize: 12,
-              onPressed: empty ? null : _toggle,
+              onPressed: empty || s.playing ? null : _toggle,
             ),
             const SizedBox(width: AppSpacing.x2),
             Text(
@@ -746,12 +815,16 @@ class _ChoreographyCardState extends ConsumerState<ChoreographyCard>
           ],
         ),
       ),
-      child: empty
-          ? Text(
-              tracks.isEmpty ? '勾选参与设备后生成动作编排' : '这个会话没有编排动作',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (empty)
+            Text(
+              tracks.isEmpty ? '勾选参与设备后才能编排动作' : '这个会话没有编排动作',
               style: t.subhead.copyWith(color: c.secondaryLabel),
             )
-          : AnimatedBuilder(
+          else
+            AnimatedBuilder(
               animation: _play,
               builder: (context, _) => TimelineTrack(
                 tracks: tracks,
@@ -761,14 +834,20 @@ class _ChoreographyCardState extends ConsumerState<ChoreographyCard>
                 ],
                 position: _play.value,
                 positionLabel: _stamp(s.timelineLength * _play.value),
-                onSeek: (v) {
-                  _play.value = v;
-                  if (_play.isAnimating) _play.forward();
-                },
+                // 正在执行时播放头表示真实进度，不能拖。
+                onSeek: s.playing
+                    ? null
+                    : (v) {
+                        _play.value = v;
+                        if (_play.isAnimating) _play.forward();
+                      },
                 trackHeight: 26,
                 labelStyle: t.subheadMedium.copyWith(color: c.label),
               ),
             ),
+          ?buttons,
+        ],
+      ),
     );
   }
 }
@@ -849,13 +928,21 @@ class ReceiptCard extends ConsumerWidget {
                             style: t.body.copyWith(color: c.label),
                           ),
                         ),
-                        Text(
-                          a.ok
-                              ? '回执 ${a.latency?.inMilliseconds ?? 0} ms'
-                              : _ackError(a.error),
-                          style: t.footnote.copyWith(
-                            color: a.ok ? c.secondaryLabel : s.critical.fg,
-                            fontFeatures: const [FontFeature.tabularFigures()],
+                        const SizedBox(width: AppSpacing.x2),
+                        Flexible(
+                          child: Text(
+                            a.ok
+                                ? a.latency == null
+                                      ? '已完成'
+                                      : '回执 ${a.latency!.inMilliseconds} ms'
+                                : a.message ?? _ackError(a.error),
+                            textAlign: TextAlign.right,
+                            style: t.footnote.copyWith(
+                              color: a.ok ? c.secondaryLabel : s.critical.fg,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
                           ),
                         ),
                       ],

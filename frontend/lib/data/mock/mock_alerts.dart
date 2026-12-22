@@ -287,5 +287,28 @@ class MockAlertRepository implements AlertRepository {
   Stream<List<NotifyChannel>> watchChannels() => _channels.watch();
 
   @override
+  Future<void> addChannel(NotifyChannelDraft d) async {
+    _channels.value = [
+      ..._channels.value,
+      NotifyChannel(d.name, switch (d.minSeverity) {
+        AlertSeverity.critical => '仅严重',
+        AlertSeverity.warning => '警告及以上',
+        AlertSeverity.info => '全部级别',
+      }, kind: d.kind),
+    ];
+  }
+
+  @override
+  Future<void> removeChannel(String name) async {
+    _channels.value = [
+      for (final c in _channels.value)
+        if (c.name != name) c,
+    ];
+  }
+
+  @override
+  Future<void> testChannel(String name) async {}
+
+  @override
   Stream<OnCallRoster> watchRoster() => _roster.watch();
 }

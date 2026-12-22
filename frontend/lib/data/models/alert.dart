@@ -176,12 +176,64 @@ enum AlertMetric {
 /// 通知渠道（Alerts.dc.html「通知渠道」）。
 @immutable
 class NotifyChannel {
-  const NotifyChannel(this.name, this.level);
+  const NotifyChannel(
+    this.name,
+    this.level, {
+    this.kind = NotifyChannelKind.inApp,
+  });
 
   final String name;
 
   /// 推送哪些级别，如「警告及以上」。
   final String level;
+  final NotifyChannelKind kind;
+}
+
+enum NotifyChannelKind {
+  inApp('应用内'),
+  webhook('群机器人'),
+  email('邮件');
+
+  const NotifyChannelKind(this.label);
+
+  final String label;
+}
+
+/// webhook 消息格式（`PUT /alert-channels` 的 `format`）。
+enum WebhookFormat {
+  feishu('飞书'),
+  dingtalk('钉钉'),
+  wecom('企业微信'),
+  slack('Slack'),
+  json('通用 JSON');
+
+  const WebhookFormat(this.label);
+
+  final String label;
+}
+
+/// 新建通知渠道。
+@immutable
+class NotifyChannelDraft {
+  const NotifyChannelDraft({
+    required this.name,
+    required this.minSeverity,
+    required this.kind,
+    this.url = '',
+    this.format = WebhookFormat.feishu,
+    this.to = const [],
+  });
+
+  final String name;
+  final AlertSeverity minSeverity;
+  final NotifyChannelKind kind;
+
+  /// webhook 地址与格式。
+  final String url;
+  final WebhookFormat format;
+
+  /// 邮件收件人。
+  final List<String> to;
 }
 
 /// 值班安排：本周值班人，未确认多久后升级给谁。

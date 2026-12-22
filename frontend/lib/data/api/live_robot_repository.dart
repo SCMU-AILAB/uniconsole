@@ -65,10 +65,17 @@ Device deviceFromJson(Map<String, dynamic> j) {
   final capabilities = meta?['capabilities'];
   final skills = meta?['skills'];
   final controls = <DeviceSkillControl>[];
+  final catalog = <DeviceSkill>[];
   if (skills is List) {
     for (final skill in skills.whereType<Map>()) {
       final name = skill['name'];
       final control = skill['control'];
+      if (name is String && name.isNotEmpty) {
+        final text = skill['description'];
+        catalog.add(
+          DeviceSkill(name, text is String && text.isNotEmpty ? text : name),
+        );
+      }
       if (name is String && name.isNotEmpty && control is Map) {
         final role = control['role'];
         final interaction = control['interaction'];
@@ -105,6 +112,7 @@ Device deviceFromJson(Map<String, dynamic> j) {
         ? capabilities.whereType<String>().toSet()
         : null,
     skillControls: controls,
+    skills: catalog,
   );
 }
 

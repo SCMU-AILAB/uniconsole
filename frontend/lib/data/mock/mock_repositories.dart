@@ -100,6 +100,7 @@ class MockWorld {
   void dispose() {
     leases.dispose();
     missions.dispose();
+    sessions.dispose();
     maintenance.dispose();
     agent.dispose();
   }

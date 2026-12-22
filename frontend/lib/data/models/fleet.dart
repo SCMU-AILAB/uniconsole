@@ -25,6 +25,7 @@ class TrackAction {
     required this.end,
     required this.action,
     this.kind = TrackActionKind.pose,
+    this.command,
   });
 
   final String deviceId;
@@ -32,6 +33,9 @@ class TrackAction {
   final Duration end;
   final String action;
   final TrackActionKind kind;
+
+  /// 直接指定的协议指令（通过接口写入）；界面不编辑，保存时原样带回。
+  final Map<String, dynamic>? command;
 }
 
 /// 同步指令中单台设备的回执（`POST /fleet-sessions/{id}/commands` 的返回项）。
@@ -42,12 +46,16 @@ class FleetAck {
     required this.ok,
     this.latency,
     this.error,
+    this.message,
   });
 
   final String deviceId;
   final bool ok;
   final Duration? latency;
   final CommandError? error;
+
+  /// 服务端给出的具体原因，如「打招呼」执行失败。
+  final String? message;
 }
 
 /// 上一条同步指令及各设备回执（Fleet.dc.html「上一条指令回执」）。
@@ -89,6 +97,7 @@ class FleetSession {
     this.timelineLength = const Duration(seconds: 16),
     this.lastReceipt,
     this.paused = false,
+    this.playbackStartedAt,
   });
 
   final String id;
@@ -119,6 +128,10 @@ class FleetSession {
   /// 全局急停时所有会话暂停。
   final bool paused;
 
+  /// 正在执行动作编排时，时间轴 0 点对应的时刻；没有执行时为 null。
+  final DateTime? playbackStartedAt;
+  bool get playing => playbackStartedAt != null;
+
   String get name => '联调会话 #$number';
   String? get leaderId => deviceIds.firstOrNull;
 
@@ -129,6 +142,8 @@ class FleetSession {
     List<TrackAction>? timeline,
     FleetReceipt? lastReceipt,
     bool? paused,
+    Duration? timelineLength,
+    DateTime? Function()? playbackStartedAt,
   }) => FleetSession(
     id: id,
     number: number,
@@ -144,9 +159,12 @@ class FleetSession {
     lostLinkAction: lostLinkAction,
     clockSkew: clockSkew,
     timeline: timeline ?? this.timeline,
-    timelineLength: timelineLength,
+    timelineLength: timelineLength ?? this.timelineLength,
     lastReceipt: lastReceipt ?? this.lastReceipt,
     paused: paused ?? this.paused,
+    playbackStartedAt: playbackStartedAt == null
+        ? this.playbackStartedAt
+        : playbackStartedAt(),
   );
 }
 

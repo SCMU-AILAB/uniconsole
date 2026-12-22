@@ -173,12 +173,19 @@ Future<ProviderContainer> openLive(
   required Map<String, Object?>? data,
   double width = 1440,
   String? writeError,
+  List<(String, Object?)>? writes,
 }) async {
   tester.view.physicalSize = Size(width, 1000);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   final client = MockClient((r) async {
     final path = r.url.path.replaceFirst('/api/v1', '');
+    if (r.method != 'GET') {
+      writes?.add((
+        '${r.method} $path',
+        r.body.isEmpty ? null : jsonDecode(r.body),
+      ));
+    }
     if (r.method != 'GET' && writeError != null) {
       return http.Response.bytes(
         utf8.encode(
@@ -324,6 +331,177 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.textContaining('手动录制'), findsWidgets);
     expect(c.read(demoProvider), isFalse);
+    await close(tester);
+  });
+
+  /// 没有暂停的会话，设备上报了技能。
+  Map<String, Object?> running({String? playing}) {
+    final data = _sparse();
+    final session = {
+      ...(data['/fleet-sessions'] as List).single as Map<String, Object?>,
+      'paused': false,
+      'timeline': [
+        {
+          'device_id': 'dog-1',
+          'start_ms': 0,
+          'end_ms': 2000,
+          'action': 'hello',
+          'kind': 'act',
+        },
+      ],
+      'timeline_length_ms': 2000,
+      'playback_started_at': playing,
+    };
+    final device = {
+      ..._device,
+      'meta': {
+        'skills': [
+          {'name': 'hello', 'description': '打招呼'},
+          {'name': 'say', 'description': '播报'},
+        ],
+      },
+    };
+    return {
+      ...data,
+      '/devices': [device],
+      '/devices/dog-1': device,
+      '/fleet-sessions': [session],
+    };
+  }
+
+  for (final width in [1440.0, 390.0]) {
+    testWidgets('编排：接在后面加动作并保存 · ${width.toInt()} 宽', (tester) async {
+      final writes = <(String, Object?)>[];
+      await openLive(
+        tester,
+        '/fleet/s-1',
+        data: running(),
+        width: width,
+        writes: writes,
+      );
+      await tapText(tester, '编辑编排');
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('打招呼'), findsWidgets);
+      await tapText(tester, '移动');
+      await tapText(tester, '添加动作');
+      await tapText(tester, '保存');
+      final (path, body) = writes.single;
+      expect(path, 'PATCH /fleet-sessions/s-1');
+      expect((body! as Map)['timeline'], [
+        {
+          'device_id': 'dog-1',
+          'start_ms': 0,
+          'end_ms': 2000,
+          'action': 'hello',
+          'kind': 'act',
+        },
+        {
+          'device_id': 'dog-1',
+          'start_ms': 2000,
+          'end_ms': 4000,
+          'action': '前进 1 m',
+          'kind': 'move',
+        },
+      ]);
+      await close(tester);
+    });
+  }
+
+  testWidgets('编排：时间重叠时不能添加', (tester) async {
+    await openLive(tester, '/fleet/s-1', data: running());
+    await tapText(tester, '编辑编排');
+    await tester.enterText(find.bySemanticsLabel('开始（秒）').last, '1');
+    await tester.pump();
+    expect(find.textContaining('时间重叠'), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('编排：确认后才执行，执行中只能停止', (tester) async {
+    final writes = <(String, Object?)>[];
+    await openLive(tester, '/fleet/s-1', data: running(), writes: writes);
+    await tapText(tester, '执行编排');
+    expect(writes, isEmpty);
+    await tapText(tester, '开始执行');
+    expect(writes.single.$1, 'POST /fleet-sessions/s-1/play');
+    await close(tester);
+
+    writes.clear();
+    final now = DateTime.now().toUtc().toIso8601String();
+    await openLive(
+      tester,
+      '/fleet/s-1',
+      data: running(playing: now),
+      writes: writes,
+    );
+    expect(find.text('编辑编排'), findsNothing);
+    await tapText(tester, '停止执行');
+    expect(writes.single.$1, 'POST /fleet-sessions/s-1/play/stop');
+    await close(tester);
+  });
+
+  testWidgets('没有地图时可以直接登记', (tester) async {
+    final writes = <(String, Object?)>[];
+    await openLive(tester, Routes.missions, data: _empty(), writes: writes);
+    await tapText(tester, '登记地图');
+    Future<void> fill(String label, String text) =>
+        tester.enterText(find.bySemanticsLabel(label).last, text);
+    await fill('名称', '大厅');
+    await fill('地图 ID', 'hall');
+    await fill('宽（米）', '40');
+    await fill('高（米）', '20');
+    await fill('左下角 x（米）', '-10');
+    await tester.pump();
+    await tapText(tester, '登记');
+    expect(writes.single.$1, 'POST /maps');
+    expect(writes.single.$2, {
+      'id': 'hall',
+      'name': '大厅',
+      'width_m': 40.0,
+      'height_m': 20.0,
+      'origin': [-10.0, 0.0],
+    });
+    await close(tester);
+  });
+
+  testWidgets('添加邮件渠道时保留已有渠道', (tester) async {
+    final writes = <(String, Object?)>[];
+    const old = {
+      'name': '值班群',
+      'min_severity': 'info',
+      'kind': 'webhook',
+      'url': 'https://example.com/hook',
+      'format': 'wecom',
+    };
+    await openLive(
+      tester,
+      Routes.alerts,
+      data: {
+        ..._sparse(),
+        '/alert-channels': [old],
+      },
+      writes: writes,
+    );
+    await tester.ensureVisible(find.bySemanticsLabel('添加通知渠道'));
+    await tester.tap(find.bySemanticsLabel('添加通知渠道'));
+    await tester.pumpAndSettle(const Duration(milliseconds: 50));
+    await tapText(tester, '邮件');
+    await tester.enterText(find.bySemanticsLabel('名称，如 值班群').last, '值班邮箱');
+    await tester.enterText(
+      find.bySemanticsLabel('收件人邮箱，多个用逗号分开').last,
+      'a@example.com，b@example.com',
+    );
+    await tester.pump();
+    await tapText(tester, '添加');
+    expect(writes.single.$1, 'PUT /alert-channels');
+    expect(writes.single.$2, [
+      old,
+      {
+        'name': '值班邮箱',
+        'min_severity': 'warning',
+        'kind': 'email',
+        'to': ['a@example.com', 'b@example.com'],
+      },
+    ]);
     await close(tester);
   });
 }

@@ -46,6 +46,7 @@ class LiveFleetRepository implements FleetRepository {
           ok: a['ok'] == true,
           latency: a['latency_ms'] == null ? null : _ms(a['latency_ms']),
           error: a['ok'] == true ? null : commandErrorFromJson(a['error']),
+          message: a['ok'] == true ? null : a['message'],
         ),
     ],
   );
@@ -73,6 +74,7 @@ class LiveFleetRepository implements FleetRepository {
           end: _ms(a['end_ms']),
           action: a['action'] ?? '',
           kind: enumOr(TrackActionKind.values, a['kind'], TrackActionKind.act),
+          command: a['command'] is Map ? jsonMap(a['command']) : null,
         ),
     ],
     timelineLength: _ms(j['timeline_length_ms']),
@@ -80,6 +82,9 @@ class LiveFleetRepository implements FleetRepository {
         ? null
         : _receipt(jsonMap(j['last_receipt'])),
     paused: j['paused'] == true,
+    playbackStartedAt: j['playback_started_at'] == null
+        ? null
+        : DateTime.parse(j['playback_started_at']).toLocal(),
   );
 
   @override
@@ -146,6 +151,32 @@ class LiveFleetRepository implements FleetRepository {
   Future<void> setFormation(String sessionId, Formation formation) => _call(
     () => robot.api.patch(_path(sessionId), {'formation': formation.name}),
   );
+
+  @override
+  Future<void> setTimeline(String sessionId, List<TrackAction> timeline) =>
+      _call(
+        () => robot.api.patch(_path(sessionId), {
+          'timeline': [
+            for (final a in timeline)
+              {
+                'device_id': a.deviceId,
+                'start_ms': a.start.inMilliseconds,
+                'end_ms': a.end.inMilliseconds,
+                'action': a.action,
+                'kind': a.kind.name,
+                'command': ?a.command,
+              },
+          ],
+        }),
+      );
+
+  @override
+  Future<void> play(String sessionId) =>
+      _call(() => robot.api.post('${_path(sessionId)}/play'));
+
+  @override
+  Future<void> stopPlay(String sessionId) =>
+      _call(() => robot.api.post('${_path(sessionId)}/play/stop'));
 
   @override
   Future<void> resume(String sessionId) =>

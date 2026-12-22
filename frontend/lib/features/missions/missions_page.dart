@@ -8,6 +8,7 @@ import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
 import '../common/notice.dart';
+import 'map_dialogs.dart';
 import 'mission_map.dart';
 import 'mission_state.dart';
 
@@ -27,6 +28,8 @@ class MissionsPage extends ConsumerWidget {
     final uiNotifier = ref.read(missionsUiProvider.notifier);
     final mapId = ref.watch(activeMapIdProvider);
     final map = ref.watch(selectedMapProvider);
+    final role = ref.watch(currentUserProvider).value?.role;
+    final canEditMaps = role == MemberRole.admin || role == MemberRole.owner;
     final canRemap = ref.watch(missionRepositoryProvider).canRemap;
     final size = LayoutSize.ofContext(context);
     final mobile = size.isMobile;
@@ -125,11 +128,33 @@ class MissionsPage extends ConsumerWidget {
                 ? errorText(state.error!)
                 : state.isLoading
                 ? null
-                : '任务、充电桩和围栏都画在地图上。目前由管理员通过接口登记地图（POST /maps）。',
+                : canEditMaps
+                ? '任务、充电桩和围栏都画在地图上，先登记一张。'
+                : '任务、充电桩和围栏都画在地图上，请管理员先登记一张。',
+            action: canEditMaps && state.hasValue
+                ? PrimaryButton(
+                    label: '登记地图',
+                    onPressed: () => showAddMap(context, ref),
+                  )
+                : null,
           ),
         ],
       );
     }
+
+    final mapMenu = AppMenu<bool>(
+      options: [
+        const MenuOption(true, '登记地图'),
+        if (map != null) MenuOption(false, '删除「${map.shortName}」'),
+      ],
+      onSelected: (add) =>
+          add ? showAddMap(context, ref) : confirmDeleteMap(context, ref, map!),
+      anchor: (context, toggle) => SecondaryButton(
+        label: '地图',
+        trailingIcon: AppIcons.chevronDown,
+        onPressed: toggle,
+      ),
+    );
 
     return AppPage(
       title: '地图与任务',
@@ -137,9 +162,11 @@ class MissionsPage extends ConsumerWidget {
       actions: [
         if (!inlinePicker) mapPicker,
         if (canRemap) SecondaryButton(label: '重新建图', onPressed: remap),
+        if (canEditMaps) mapMenu,
         PrimaryButton(label: '新建任务', onPressed: newMission),
       ],
       mobileActions: [
+        if (canEditMaps) mapMenu,
         AppIconButton(
           icon: AppIcons.plus,
           label: '新建任务',
@@ -709,6 +736,21 @@ class _MissionSetup extends ConsumerWidget {
             );
             if (text == null) return;
             await ref.guard(() => repo.configure(m.id, schedule: text));
+          },
+        ),
+        SecondaryButton(
+          label: '删除任务',
+          onPressed: () async {
+            final ok = await confirmAction(
+              context,
+              title: '删除任务「${m.name}」？',
+              message: m.state == MissionState.running
+                  ? '任务正在执行，设备会立即停下。点位和排期一起删除，不能恢复。'
+                  : '点位和排期一起删除，不能恢复。',
+              confirmLabel: '删除',
+              destructive: true,
+            );
+            if (ok) await ref.guard(() => repo.deleteMission(m.id));
           },
         ),
       ],

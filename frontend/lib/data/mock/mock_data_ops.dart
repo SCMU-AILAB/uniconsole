@@ -191,8 +191,8 @@ abstract final class MockOpsData {
 
   static const channels = [
     NotifyChannel('App 推送', '全部级别'),
-    NotifyChannel('邮件', '警告及以上'),
-    NotifyChannel('团队 IM（Webhook）', '警告及以上'),
+    NotifyChannel('邮件', '警告及以上', kind: NotifyChannelKind.email),
+    NotifyChannel('团队 IM（Webhook）', '警告及以上', kind: NotifyChannelKind.webhook),
     NotifyChannel('短信 / 电话', '仅严重'),
   ];
 

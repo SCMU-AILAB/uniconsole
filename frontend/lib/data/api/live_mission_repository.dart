@@ -107,6 +107,30 @@ class LiveMissionRepository implements MissionRepository {
     return j['id'];
   }
 
+  @override
+  Future<void> addMap(MapDraft draft) async {
+    await robot.api.post('/maps', {
+      'id': draft.id,
+      'name': draft.name,
+      'width_m': draft.width,
+      'height_m': draft.height,
+      'origin': [draft.origin.dx, draft.origin.dy],
+    });
+    robot.notifyLocal('changed', 'maps');
+  }
+
+  @override
+  Future<void> deleteMap(String mapId) async {
+    await robot.api.delete('/maps/${Uri.encodeComponent(mapId)}');
+    robot.notifyLocal('changed', 'maps');
+  }
+
+  @override
+  Future<void> deleteMission(String missionId) async {
+    await robot.api.delete(_path(missionId));
+    _changed();
+  }
+
   void _changed() => robot.notifyLocal('changed', 'missions');
 
   Future<void> _patch(String id, Map<String, Object?> body) async {

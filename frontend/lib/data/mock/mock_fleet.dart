@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import '../models/models.dart';
@@ -169,6 +170,77 @@ class MockFleetRepository implements FleetRepository {
   }
 
   @override
+  Future<void> setTimeline(String sessionId, List<TrackAction> timeline) async {
+    _require(sessionId);
+    _update(
+      sessionId,
+      (s) => s.copyWith(
+        timeline: timeline,
+        timelineLength: timeline.fold<Duration>(
+          Duration.zero,
+          (a, t) => t.end > a ? t.end : a,
+        ),
+      ),
+    );
+  }
+
+  final _plays = <String, Timer>{};
+
+  void dispose() {
+    for (final t in _plays.values) {
+      t.cancel();
+    }
+  }
+
+  void _finishPlay(String sessionId, {required bool ok}) {
+    _plays.remove(sessionId)?.cancel();
+    _update(
+      sessionId,
+      (s) => s.copyWith(
+        playbackStartedAt: () => null,
+        lastReceipt: FleetReceipt(
+          label: '时间轴执行',
+          sentAt: DateTime.now(),
+          acks: [
+            for (final d in s.deviceIds)
+              FleetAck(
+                deviceId: d,
+                ok: ok,
+                error: ok ? null : CommandError.rejected,
+                message: ok ? null : '播放已中止',
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Future<void> play(String sessionId) async {
+    final s = _require(sessionId);
+    if (s.paused) throw const FleetException('急停中，不能执行编排');
+    if (s.playing) throw const FleetException('时间轴已在播放');
+    _update(
+      sessionId,
+      (s) => s.copyWith(playbackStartedAt: () => DateTime.now()),
+    );
+    _plays[sessionId] = Timer(
+      s.timelineLength,
+      () => _finishPlay(sessionId, ok: true),
+    );
+  }
+
+  @override
+  Future<void> stopPlay(String sessionId) async {
+    final s = _require(sessionId);
+    if (!s.playing) return;
+    for (final d in s.deviceIds) {
+      world.fleet.robot(d)?.stop();
+    }
+    _finishPlay(sessionId, ok: false);
+  }
+
+  @override
   Future<void> resume(String sessionId) async =>
       _update(sessionId, (s) => s.copyWith(paused: false));
 
@@ -224,6 +296,7 @@ class MockFleetRepository implements FleetRepository {
   @override
   Future<void> end(String sessionId) async {
     final s = _require(sessionId);
+    _plays.remove(sessionId)?.cancel();
     await Future<void>.delayed(const Duration(milliseconds: 120));
     for (final d in s.deviceIds) {
       world.fleet.robot(d)?.stop();
@@ -257,6 +330,11 @@ class MockFleetRepository implements FleetRepository {
 
   /// 全局急停时暂停所有会话。
   void setPaused(bool paused) {
+    if (paused) {
+      for (final id in _plays.keys.toList()) {
+        _finishPlay(id, ok: false);
+      }
+    }
     _sessions.value = [
       for (final s in _sessions.value) s.copyWith(paused: paused),
     ];

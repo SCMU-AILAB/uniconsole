@@ -228,11 +228,58 @@ class LiveAlertRepository implements AlertRepository {
           'critical' => '仅严重',
           'warning' => '警告及以上',
           _ => '全部',
-        }),
+        }, kind: _kind(j['kind'])),
     ],
     resources: {'alert_channels'},
     every: _every,
   );
+
+  static NotifyChannelKind _kind(Object? v) => switch (v) {
+    'webhook' => NotifyChannelKind.webhook,
+    'email' => NotifyChannelKind.email,
+    _ => NotifyChannelKind.inApp,
+  };
+
+  /// 服务端只提供整表替换：先读最新的再改，避免丢掉别人刚加的。
+  Future<void> _editChannels(
+    List<Map<String, dynamic>> Function(List<Map<String, dynamic>>) edit,
+  ) async {
+    final now = jsonRows(await robot.api.get('/alert-channels'));
+    await robot.api.put('/alert-channels', edit(now));
+    robot.notifyLocal('changed', 'alert_channels');
+  }
+
+  @override
+  Future<void> addChannel(NotifyChannelDraft d) => _editChannels(
+    (list) => [
+      ...list,
+      {
+        'name': d.name,
+        'min_severity': d.minSeverity.name,
+        ...switch (d.kind) {
+          NotifyChannelKind.inApp => const {'kind': 'in_app'},
+          NotifyChannelKind.webhook => {
+            'kind': 'webhook',
+            'url': d.url,
+            'format': d.format.name,
+          },
+          NotifyChannelKind.email => {'kind': 'email', 'to': d.to},
+        },
+      },
+    ],
+  );
+
+  @override
+  Future<void> removeChannel(String name) => _editChannels(
+    (list) => [
+      for (final c in list)
+        if (c['name'] != name) c,
+    ],
+  );
+
+  @override
+  Future<void> testChannel(String name) =>
+      robot.api.post('/alert-channels/test', {'name': name});
 
   @override
   Stream<OnCallRoster> watchRoster() => robot.poll(

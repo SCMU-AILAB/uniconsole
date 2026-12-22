@@ -356,3 +356,26 @@ class DrillResult {
   Duration get slowest =>
       responses.values.fold(Duration.zero, (a, b) => a > b ? a : b);
 }
+
+/// 登记地图所需的信息（`POST /maps`）。
+@immutable
+class MapDraft {
+  const MapDraft({
+    required this.id,
+    required this.name,
+    required this.width,
+    required this.height,
+    this.origin = Offset.zero,
+  });
+
+  /// 必须与机器人遥测里的 `map_id` 一致，否则位置对不上。
+  final String id;
+  final String name;
+
+  /// 米。
+  final double width;
+  final double height;
+
+  /// 地图左下角在机器人坐标系里的位置（米）。
+  final Offset origin;
+}

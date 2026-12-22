@@ -13,6 +13,7 @@ import 'package:uniconsole/data/api/live_recording_repository.dart';
 import 'package:uniconsole/data/api/live_robot_repository.dart';
 import 'package:uniconsole/data/api/live_safety_repository.dart';
 import 'package:uniconsole/data/models/models.dart';
+import 'package:uniconsole/features/fleet/choreography_editor.dart';
 
 /// 告警、任务、联调、录制、运维、播报、设置的真实数据仓库对着真服务端走一遍。
 ///
@@ -62,14 +63,16 @@ void main() {
   }, skip: skip);
 
   test('任务：点位坐标往返不变，播报动作带技能参数', () async {
-    await api.post('/maps', {
-      'id': 'hall',
-      'name': '一层大厅',
-      'width_m': 40,
-      'height_m': 20,
-      'origin': [-10, -5],
-    });
     final repo = LiveMissionRepository(robot);
+    const draft = MapDraft(
+      id: 'hall',
+      name: '一层大厅',
+      width: 40,
+      height: 20,
+      origin: Offset(-10, -5),
+    );
+    await repo.addMap(draft);
+    await expectLater(repo.addMap(draft), throwsA(isA<ApiException>()));
     final map = (await until(repo.watchMaps(), (l) => l.isNotEmpty)).single;
     expect(map.origin, const Offset(-10, -5));
     expect(map.toMeters(const Offset(0, 100)), const Offset(-10, -5));
@@ -117,6 +120,10 @@ void main() {
       repo.watchMissions(),
       (l) => l.single.state == MissionState.paused,
     );
+    await expectLater(repo.deleteMap(map.id), throwsA(isA<ApiException>()));
+    await repo.deleteMission(id);
+    await repo.deleteMap(map.id);
+    await until(repo.watchMaps(), (l) => l.isEmpty);
   }, skip: skip);
 
   test('联调：选设备发起、播报、急停后恢复、结束', () async {
@@ -144,6 +151,35 @@ void main() {
     await session((s) => s.formation == Formation.values.last);
     await repo.savePreset(id, '单机');
     await until(repo.watchPresets(), (l) => l.any((p) => p.name == '单机'));
+
+    TrackAction act(int from, int to, String action, TrackActionKind kind) =>
+        TrackAction(
+          deviceId: device,
+          start: Duration(milliseconds: from),
+          end: Duration(milliseconds: to),
+          action: action,
+          kind: kind,
+        );
+    await expectLater(
+      repo.setTimeline(id, [act(0, 500, '不存在的动作', TrackActionKind.act)]),
+      throwsA(isA<FleetException>()),
+    );
+    await repo.setTimeline(id, [
+      act(0, 300, '站立', TrackActionKind.pose),
+      act(300, 1000, MoveKind.forward.action(0.2), TrackActionKind.move),
+      act(1000, 1500, MoveKind.turnLeft.action(15), TrackActionKind.move),
+      act(1500, 2000, 'hello', TrackActionKind.act),
+    ]);
+    await repo.play(id);
+    await session((s) => s.playing);
+    final done = await session(
+      (s) => !s.playing && s.lastReceipt?.label == '时间轴执行',
+    );
+    expect(
+      done.lastReceipt!.acks.single.ok,
+      isTrue,
+      reason: done.lastReceipt!.acks.single.message,
+    );
 
     final stopped = await safety.setGlobalEstop(active: true);
     expect(stopped.confirmed, contains(device));
@@ -196,7 +232,33 @@ void main() {
     );
     await repo.close(a.id, note: '已处理');
     await state(AlertState.closed);
-    await repo.watchChannels().first;
+    const hook = NotifyChannelDraft(
+      name: '测试群',
+      minSeverity: AlertSeverity.critical,
+      kind: NotifyChannelKind.webhook,
+      // 保留给文档的地址段，不会真的连到谁。
+      url: 'http://192.0.2.1:9/hook',
+    );
+    await repo.addChannel(hook);
+    final channels = await until(
+      repo.watchChannels(),
+      (l) => l.any((c) => c.name == '测试群'),
+    );
+    expect(channels.last.kind, NotifyChannelKind.webhook);
+    // 没配置 SMTP 的服务器要拒绝邮件渠道。
+    await expectLater(
+      repo.addChannel(
+        const NotifyChannelDraft(
+          name: '邮件',
+          minSeverity: AlertSeverity.warning,
+          kind: NotifyChannelKind.email,
+          to: ['a@example.com'],
+        ),
+      ),
+      throwsA(isA<ApiException>()),
+    );
+    await repo.removeChannel('测试群');
+    await until(repo.watchChannels(), (l) => l.every((c) => c.name != '测试群'));
     await repo.watchRoster().first;
   }, skip: skip);
 

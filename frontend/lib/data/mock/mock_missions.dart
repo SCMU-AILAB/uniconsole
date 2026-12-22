@@ -73,6 +73,39 @@ class MockMissionRepository implements MissionRepository {
   }
 
   @override
+  Future<void> addMap(MapDraft draft) async {
+    if (map(draft.id) != null) throw StateError('地图 ID「${draft.id}」已存在');
+    _maps.value = [
+      ..._maps.value,
+      SiteMap(
+        id: draft.id,
+        name: draft.name,
+        widthMeters: draft.width,
+        heightMeters: draft.height,
+        origin: draft.origin,
+      ),
+    ];
+  }
+
+  @override
+  Future<void> deleteMap(String mapId) async {
+    final used = missions.where((m) => m.mapId == mapId).length;
+    if (used > 0) throw StateError('这张地图上还有 $used 个任务，请先删除它们');
+    _maps.value = [
+      for (final m in _maps.value)
+        if (m.id != mapId) m,
+    ];
+  }
+
+  @override
+  Future<void> deleteMission(String missionId) async {
+    _missions.value = [
+      for (final m in _missions.value)
+        if (m.id != missionId) m,
+    ];
+  }
+
+  @override
   Future<void> setState(String missionId, MissionState state) async {
     _replace(missionId, (m) => m.copyWith(state: state));
   }
