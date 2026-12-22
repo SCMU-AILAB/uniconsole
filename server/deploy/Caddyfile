@@ -1,0 +1,35 @@
+# HTTPS 入口：TLS 在本机终止，再转给 uniconsole-server。由 setup-https.sh 以容器方式运行。
+# 公网 443 / 80 由 frp 原样转发到本机 8443 / 8880，证书私钥不离开这台机器。
+{
+	https_port {$HTTPS_PORT:8443}
+	http_port {$HTTP_PORT:8880}
+	admin off
+	# 用 IP 访问时客户端不发送 SNI，按这个名字选证书
+	default_sni {$PUBLIC_HOST}
+	servers {
+		listener_wrappers {
+			# 只接受本机 frpc 带来的 PROXY 头，还原真实客户端 IP
+			proxy_protocol {
+				allow 127.0.0.1/32
+				timeout 5s
+			}
+			tls
+		}
+	}
+}
+
+{$PUBLIC_HOST} {
+	# Let's Encrypt 只给 IP 签发 6 天的短期证书（shortlived），Caddy 会自动续期；域名同样适用
+	tls {
+		issuer acme {
+			profile shortlived
+		}
+	}
+	encode gzip
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+	reverse_proxy 127.0.0.1:{$UPSTREAM_PORT:8800}
+}

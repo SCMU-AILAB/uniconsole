@@ -4,6 +4,24 @@ serverAddr = "1.13.195.109"
 serverPort = 6001
 auth.token = "<与 /etc/frp/frpc.toml 相同>"
 
+# HTTPS：原样转发给本机 Caddy（见 deploy/https.md），PROXY 头带上真实客户端 IP
+[[proxies]]
+name = "uniconsole-https"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8443
+remotePort = 443
+transport.proxyProtocolVersion = "v2"
+
+[[proxies]]
+name = "uniconsole-http"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8880
+remotePort = 80
+transport.proxyProtocolVersion = "v2"
+
+# 明文入口：所有客户端和机器人切换到 HTTPS 后删除这一段
 [[proxies]]
 name = "uniconsole-api"
 type = "tcp"

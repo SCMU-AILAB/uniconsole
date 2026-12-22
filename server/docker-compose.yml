@@ -5,7 +5,7 @@ services:
       POSTGRES_USER: uniconsole
       POSTGRES_PASSWORD: uniconsole
       POSTGRES_DB: uniconsole
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]   # 默认口令，只对本机开放
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U uniconsole"]

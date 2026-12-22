@@ -65,7 +65,8 @@ flutter run -d macos
 
 ## 安全设计
 
-- **急停永远可达**：任何角色都可以触发单机 / 全局急停，急停期间所有运动指令被拒绝；解除默认需要管理者。
+- **急停永远可达**：能看到设备的任何角色都可以触发急停，急停期间所有运动指令被拒绝，服务重启后仍然保持；解除默认需要管理者。
+  触发后逐台等待机器人确认，没有确认的设备会列出来。空格键只触发急停，解除必须点按钮并确认。
 - **控制权**：同一时刻一台设备只有一个控制者（租约），没有控制权时只读；租约过期自动停止并释放。
 - **多层停止保护**：机器人端 300 ms 看门狗、与服务器断线即停、前端断线服务器补发停止。
 - **限速**：服务器安全策略、速度档位、机器人后端上限三者取最小值。
@@ -75,8 +76,15 @@ flutter run -d macos
 
 | | 测试 | 规范 |
 |---|---|---|
-| server | `cargo test --workspace` | `cargo fmt --all && cargo clippy --workspace --all-targets` |
+| server | `cargo test --workspace`（集成测试需要 `DATABASE_URL`，会自建临时库） | `cargo fmt --all && cargo clippy --workspace --all-targets` |
 | robot | `uv run pytest` | `uv run ruff check src tests && uv run ruff format src tests` |
-| frontend | `flutter test` | `flutter analyze` |
+| frontend | `flutter test`；对真服务端：`tool/console_e2e.sh` | `flutter analyze` |
+
+提交后 GitHub Actions（`.github/workflows/ci.yml`）会跑同样的检查。
+
+## 上线
+
+依次完成：[启用 HTTPS](server/deploy/https.md)、[每日备份](server/deploy/backup.md)、`.env` 里 `REGISTRATION_ENABLED=false`。
+部署与回滚见 [`server/AGENTS.md`](server/AGENTS.md)。
 
 各子项目的协作约定见对应目录下的 `AGENTS.md`。

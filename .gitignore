@@ -39,3 +39,11 @@ frontend/screenshots/
 frontend/.vscode/
 # 设计稿不公开，只保留在本地
 frontend/design/
+
+# 部署时保留的上一个版本
+server/releases/
+
+# Android 发布签名
+frontend/android/key.properties
+*.jks
+*.keystore
