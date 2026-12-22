@@ -53,8 +53,11 @@ WorkingDirectory={root.replace('%', '%%')}
 ExecStart={quote(root + '/.venv/bin/uniagent')}
 Environment=PYTHONUNBUFFERED=1
 UMask=0077
+# 事件循环卡死时由 systemd 结束并重启；代理启动后会先发一次停止
+NotifyAccess=main
+WatchdogSec=10
 Restart=on-failure
-RestartSec=5
+RestartSec=1
 TimeoutStopSec=15
 
 [Install]

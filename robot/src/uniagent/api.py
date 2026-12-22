@@ -36,6 +36,11 @@ def create_app(settings: Settings | None = None, connect_server: bool = True) ->
         await backend.connect()
         controller = Controller(backend, settings)
         link = ServerLink(controller)
+        # 上一个进程可能在行走中崩溃：接管后先停一次
+        try:
+            await controller.stop()
+        except AdapterError:
+            log.exception("启动时停止失败，将持续重试")
         controller.on_event = link.emit_event
         app.state.controller = controller
         app.state.link = link
@@ -82,7 +87,9 @@ def create_app(settings: Settings | None = None, connect_server: bool = True) ->
             "server_connected": link.connected,
             "server_error": link.last_error,
             "estop": c.estop,
+            "estop_source": c.estop_source,
             "moving": c.moving,
+            "halt_pending": c.halt_pending,
             "video_sessions": len(link.video.sessions) if link.video is not None else 0,
             "camera_frame_age_ms": round((time.monotonic() - frame.stamp) * 1000) if frame else None,
             "lidar": c.backend.lidar_info(),
@@ -114,7 +121,7 @@ def create_app(settings: Settings | None = None, connect_server: bool = True) ->
     @app.post("/commands", dependencies=[Depends(require_local_token)])
     async def command(cmd: Command, c: Ctl):
         try:
-            await c.handle(cmd)
+            await c.handle(cmd, source="local_api")
         except CommandRejected as e:
             raise HTTPException(423, str(e))
         except AdapterError as e:
@@ -124,12 +131,16 @@ def create_app(settings: Settings | None = None, connect_server: bool = True) ->
     # 急停不需要令牌：任何能访问到机器人的人都可以触发（HANDOFF §8.1）
     @app.post("/estop")
     async def estop(c: Ctl):
-        await c.trigger_estop(source="local_api")
+        try:
+            await c.trigger_estop(source="local_api")
+        except AdapterError as e:
+            # 急停标志已生效，硬件停止由看门狗继续重试
+            raise HTTPException(500, f"急停已锁定，但硬件未确认：{e}")
         return {"estop": True}
 
     @app.post("/estop/release", dependencies=[Depends(require_local_token)])
     async def release(c: Ctl):
-        await c.handle(ReleaseEstopCmd())
+        await c.handle(ReleaseEstopCmd(), source="local_api")
         return {"estop": False}
 
     return app

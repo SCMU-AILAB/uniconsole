@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import time
 
 import pytest
 
@@ -13,7 +14,7 @@ from uniagent.adapters import AdapterError, create_backend
 from uniagent.adapters.unitree import UnitreeAdapter
 from uniagent.config import Settings
 from uniagent.controller import Controller
-from uniagent.protocol import ActionCmd, MoveCmd, SetModeCmd, StopCmd
+from uniagent.protocol import ActionCmd, EstopCmd, MoveCmd, SetModeCmd, StopCmd
 
 
 def run(coro):
@@ -70,3 +71,131 @@ def test_legacy_adapter_settings_and_current_override(monkeypatch):
     monkeypatch.setenv("UNITREE_MAX_FORWARD", "0.1")
     current = create_backend(Settings(adapter="unitree"))
     assert current.limits.forward_m_s == 0.1
+
+
+# ───────── 真实 UnitreeGo2Adapter + 假 SDK ─────────
+
+
+class FakeSport:
+    """记录原生调用；delays 为阻塞秒数。"""
+
+    def __init__(self):
+        self.calls, self.delays = [], {}
+
+    def set_timeout(self, seconds): ...
+
+    def init(self): ...
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def call(*args):
+            self.calls.append((name, args))
+            time.sleep(self.delays.get(name, 0))
+            return 0
+
+        return call
+
+
+async def hardware():
+    from types import SimpleNamespace
+
+    from robot import Go2Bindings, UnitreeGo2Adapter, UnitreeGo2Config
+
+    sport = FakeSport()
+    channel = SimpleNamespace(initialize=lambda *a, **k: None, release=lambda: None)
+    backend = UnitreeAdapter(simulated=True)
+    backend.robot = UnitreeGo2Adapter(UnitreeGo2Config(), bindings=Go2Bindings(channel, lambda: sport))
+    await backend.robot.connect()
+    return Controller(backend, Settings()), sport
+
+
+def test_estop_is_not_queued_behind_slow_moves():
+    async def scenario():
+        c, sport = await hardware()
+        sport.delays["move"] = 0.1
+        moves = []
+        for _ in range(20):  # 约 50 Hz，远快于 SDK
+            moves.append(asyncio.create_task(c.handle(MoveCmd(vx=0.3, vy=0, wz=0))))
+            await asyncio.sleep(0.02)
+        started = time.monotonic()
+        await c.handle(EstopCmd())
+        elapsed = time.monotonic() - started
+        await asyncio.gather(*moves, return_exceptions=True)
+        assert sport.calls[-1][0] == "damp"
+        assert elapsed < 0.25  # 最多等一次正在执行的 move
+
+    asyncio.run(scenario())
+
+
+def test_move_never_reaches_sdk_after_halt():
+    async def scenario():
+        c, sport = await hardware()
+        for i in range(60):
+            sport.calls.clear()
+            sport.delays["hello"] = 0.004
+            skill = asyncio.create_task(c.handle(ActionCmd(name="hello")))
+            await asyncio.sleep(0.001)
+            moves = [asyncio.create_task(c.handle(MoveCmd(vx=0.3, vy=0, wz=0))) for _ in range(3)]
+            await asyncio.sleep(i % 12 * 0.0005)
+            await c.handle(StopCmd())
+            await asyncio.gather(skill, *moves, return_exceptions=True)
+            order = [n for n, _ in sport.calls]
+            assert order[-1] == "stop_move", order
+
+    asyncio.run(scenario())
+
+
+def test_stop_is_not_overtaken_by_a_new_skill():
+    async def scenario():
+        c, sport = await hardware()
+        sport.delays["hello"] = 0.05
+        first = asyncio.create_task(c.handle(ActionCmd(name="hello")))
+        await asyncio.sleep(0.01)
+        started = time.monotonic()
+        stop = asyncio.create_task(c.handle(StopCmd()))
+        await asyncio.sleep(0.005)
+        late = asyncio.create_task(
+            c.handle(ActionCmd(name="move", params={"forward_m_s": 0.3, "duration_s": 2.0}))
+        )
+        await stop
+        assert time.monotonic() - started < 0.5
+        await asyncio.gather(first, late, return_exceptions=True)
+        assert "move" not in [n for n, _ in sport.calls]
+
+    asyncio.run(scenario())
+
+
+def test_skill_speed_respects_policy():
+    async def scenario():
+        c, sport = await hardware()
+        c.apply_server_limits(0.1, 0.2)
+        await c.handle(
+            ActionCmd(name="move", params={"forward_m_s": 0.3, "yaw_rad_s": 0.6, "duration_s": 0.1})
+        )
+        assert next(a for n, a in sport.calls if n == "move") == (0.1, 0.0, 0.2)
+
+    asyncio.run(scenario())
+
+
+def test_parse_lowstate():
+    from types import SimpleNamespace as NS
+
+    from uniagent.adapters.unitree_lowstate import parse_lowstate
+
+    msg = NS(
+        bms_state=NS(soc=73, cycle=12, bq_ntc=(30, 31)),
+        power_v=29.41,
+        power_a=1.234,
+        motor_state=[NS(temperature=i) for i in range(20)],
+        foot_force=(10, 20, 30, 40),
+        imu_state=NS(gyroscope=(0.1, 0.2, 0.3), accelerometer=(0.0, 0.1, 9.8)),
+    )
+    d = parse_lowstate(msg)
+    assert (d["battery"], d["voltage"], d["current"], d["battery_temp"]) == (73, 29.41, 1.23, 31)
+    assert d["joint_temps"] == [[3, 4, 5], [0, 1, 2], [9, 10, 11], [6, 7, 8]]  # FL FR RL RR
+    assert d["foot_forces"] == [20, 10, 40, 30] and d["wz"] == 0.3
+    # 字段缺失或还没有电池数据时留空，不能报 0%
+    assert "battery" not in parse_lowstate(NS(bms_state=NS(soc=0), power_v=0.0))
+    assert parse_lowstate(NS()).get("battery") is None

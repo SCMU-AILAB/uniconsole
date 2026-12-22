@@ -49,8 +49,18 @@ class RobotBackend(ABC):
     def info(self) -> dict[str, Any]:
         """{model, firmware, sn, ip}"""
 
+    def set_velocity_cap(self, forward_m_s: float, lateral_m_s: float, yaw_rad_s: float) -> None:
+        """当前生效的速度上限。技能内部会自行发速度的适配器必须在下发前按它限幅。"""
+
+    async def prepare_move(self) -> None:
+        """遥控接管前的准备（例如取消正在执行的技能）。
+
+        Controller 在它返回之后、`move` 之前再核对一次停止 / 急停，所以耗时的等待要放在这里，
+        不要放进 `move`。
+        """
+
     async def move(self, vx: float, vy: float, wz: float) -> None:
-        """发送一次速度指令（调用方负责持续刷新与停止）。"""
+        """立即发送一次速度指令（调用方负责持续刷新与停止），与 stop / damp 按调用顺序到达硬件。"""
         raise AdapterError("设备不支持速度控制")
 
     @abstractmethod

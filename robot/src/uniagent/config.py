@@ -43,7 +43,7 @@ class Settings:
     max_yaw_rate: float = 2.0
 
     # 本地 FastAPI
-    api_host: str = "0.0.0.0"
+    api_host: str = "127.0.0.1"
     api_port: int = 8000
     local_api_token: str = ""  # 为空则本地控制接口禁用
 

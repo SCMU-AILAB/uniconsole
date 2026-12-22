@@ -38,8 +38,10 @@ ADAPTER=unitree UNITREE_NETWORK_INTERFACE=eth0 uv run uniagent
   `app.api` / `app.main` / `app.perception`。
 - Go2Agent 默认应用限速前后 / 横移 0.3 m/s、转向 0.6 rad/s，且越界直接拒绝；Controller 会把速度限幅到
   `min(服务器策略, 速度档位, UNITREE_MAX_*)`，可通过 `.env` 中的 `UNITREE_MAX_FORWARD` 等放宽。
-- Go2Agent 目前只订阅 `rt/sportmodestate`，遥测中没有电量 / 关节温度（`battery` 为空）。
-  TODO：订阅 `rt/lowstate` 补齐电量、关节温度、足端力。
+- 电量、电压、电流、关节温度、足端力和角速度来自只读订阅 `rt/lowstate`（`UNITREE_LOWSTATE=0` 可关闭）。
+  bindings 没有 `idl.go2.LowState` 时自动跳过，对应字段为空并列在 `extra.unavailable`。**尚未在真机验证。**
+- 单次 SDK 调用无法中断，急停最多等待一次正在执行的调用（上限 `UNITREE_SDK_TIMEOUT`，默认 2 秒）。
+- 遥测不含 `map_id`：位置是里程计坐标，不是地图坐标，因此电子围栏和地图任务对 Go2 不生效。
 - SDK 返回 0 只表示命令被接受，不代表动作物理完成。软件急停（`damp` / `stop_move`）不是物理急停，现场必须备好遥控器。
 
 ## 已有 Go2Agent 环境的部署
@@ -70,7 +72,7 @@ ADAPTER=unitree UNITREE_NETWORK_INTERFACE=eth0 uv run uniagent
 
 2026-11-13 真机联调：ARM64 狗端、eth0 DDS、设备 `go2-cf-01`，验证真实姿态/位置上传、
 StopMove 回执和急停演练回执。回执表示 SDK 接受命令，走动/起身未在本次联调中执行。
-前置相机和真实雷达点云现已接入；低层电池/关节数据仍需通过 Go2Agent 提供。
+前置相机和真实雷达点云现已接入。
 
 本次部署的后端与狗端同网段：狗端 `192.168.31.74`，后端 `192.168.31.144:8800`。
 代理使用 `ws://192.168.31.144:8800/api/v1/robot/ws`，避免经过公网 FRP 转发。

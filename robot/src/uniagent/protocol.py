@@ -62,8 +62,8 @@ Command = Annotated[
 CommandAdapter: TypeAdapter = TypeAdapter(Command)
 
 
-# 不让机器人运动的技能（播报等）：不需要控制权，急停中也可以执行。与服务端 Command::is_motion 保持一致
-NON_MOTION_ACTIONS = frozenset({"say"})
+# 不让机器人运动的技能（播报、停止类）：急停中也可以执行。与服务端 Command::is_motion 保持一致
+NON_MOTION_ACTIONS = frozenset({"say", "stop", "stop_move", "damp"})
 
 
 def is_motion(cmd: BaseModel) -> bool:
@@ -101,8 +101,8 @@ class Telemetry(BaseModel):
     yaw: float = 0.0
     joint_temps: list[list[float]] = Field(default_factory=list)
     foot_forces: list[float] = Field(default_factory=list)
-    voltage: float = 0.0
-    current: float = 0.0
+    voltage: float | None = None  # 未上报时为空，不要填 0
+    current: float | None = None
     pose: Pose | None = None
     mode: str | None = None
     map_id: str | None = None  # pose 所在地图（服务器 GET /maps 的 id）
@@ -119,6 +119,9 @@ class Hello(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
     skills: list[dict] = Field(default_factory=list)  # [{name, description, tags, motion, control?}]
     sensors: dict | None = None  # {lidar, cameras[], topics[]}
+    # 连接时机器人是否处于急停，以及由谁触发（server / 本地来源）；服务器据此对账
+    estop: bool = False
+    estop_source: str | None = None
 
 
 class TelemetryMsg(Telemetry):
@@ -140,7 +143,10 @@ class Ack(BaseModel):
 
 
 class Event(BaseModel):
-    """level: critical / warning / info；code=estop 表示本地急停被触发。"""
+    """level: critical / warning / info。
+
+    code=estop 表示本地急停被触发，estop_released 表示本地解除，stop_failed 表示停止未被硬件执行。
+    """
 
     type: Literal["event"] = "event"
     level: str
@@ -188,6 +194,16 @@ class Welcome(BaseModel):
     heartbeat_timeout_ms: int = 1500
 
 
+class PolicyMsg(BaseModel):
+    """安全策略或限速区变化时推送给在线机器人，字段含义同 welcome。"""
+
+    type: Literal["policy"]
+    max_speed_mps: float
+    max_yaw_rate: float
+    lost_link_action: str = "stop"
+    heartbeat_timeout_ms: int = 1500
+
+
 class CommandMsg(BaseModel):
     type: Literal["command"]
     cmd_id: str
@@ -228,7 +244,7 @@ class ZonesMsg(BaseModel):
 
 
 ServerMessage = Annotated[
-    Welcome | CommandMsg | Ping | WebrtcOffer | WebrtcIce | WebrtcClose | ZonesMsg,
+    Welcome | PolicyMsg | CommandMsg | Ping | WebrtcOffer | WebrtcIce | WebrtcClose | ZonesMsg,
     Field(discriminator="type"),
 ]
 ServerMessageAdapter: TypeAdapter = TypeAdapter(ServerMessage)

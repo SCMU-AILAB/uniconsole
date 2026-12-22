@@ -12,11 +12,19 @@ uv run ruff check src tests
 
 服务端和本地 API 下发的指令都经 Controller 执行。本地 `/health`、`/info`、`/telemetry` 和 `/skills` 可用于调试。普通本地控制需配置 `LOCAL_API_TOKEN`。看门狗默认 300 ms，掉线后停止运动，重连后重新上报设备能力。
 
+停止类指令的保证：
+
+- 停止和急停一到，尚未发出的 move 全部作废；move 只保留最新一帧，不会排队。
+- 硬件拒绝停止或急停时持续重试，期间不接受新的运动，并上报 `stop_failed` 事件。
+- 遥控行走中收到姿态或技能指令，先停下再执行。
+- 解除急停后须先松开摇杆（零速，或 300 ms 无 move）才能再次运动。
+- 急停状态随 `hello` 上报；重连后是否解除由服务器核对后明确下发，不会因为 `welcome` 自动解锁。
+
 真实设备的接入和 SDK 安装见 [适配器文档](docs/adapters/)。
 
 ## 接入新的机器人
 
-1. 实现 `uniagent.adapters.RobotBackend`。适配器实现 `connect`、`info`、`stop` 和 `telemetry`，按设备能力实现 `move`、`set_mode`、`action` 和传感器接口。`stop` 应能中断普通动作。适配器可提供硬件对应的 `emergency_stop`，默认调用自身的 `stop`。
+1. 实现 `uniagent.adapters.RobotBackend`。适配器实现 `connect`、`info`、`stop` 和 `telemetry`，按设备能力实现 `move`、`set_mode`、`action` 和传感器接口。`stop` 应能中断普通动作，且可以被重复调用。接管遥控前需要等待的工作（如取消技能）放在 `prepare_move`，`move` 本身必须立即下发。技能内部会自行发速度的适配器需按 `set_velocity_cap` 限幅。适配器可提供硬件对应的 `emergency_stop`，默认调用自身的 `stop`。
 2. 提供一个接收 `Settings`、返回 `RobotBackend` 的工厂。设备 SDK、单位转换、动作映射和厂商配置放在该适配器中。可从 `Settings.model` 读取可选的显示机型覆盖值。
 3. 在适配器所在的 Python 包中注册入口。将包安装到与 `uniagent` 相同的 Python 环境，再设置 `ADAPTER=my_robot`。项目内的适配器也使用相同的注册方式。
 

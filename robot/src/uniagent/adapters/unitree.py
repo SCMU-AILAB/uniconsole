@@ -3,9 +3,10 @@
 Go2Agent 约定「Robot Skill Runtime 是唯一动作执行边界」，因此：
 - 服务器 `action` / `set_mode` 指令 → `SkillRuntime.execute(技能名)`，与 Go2Agent 的文本 / 视觉 Agent
   共用同一技能目录（register_go2_skills，44 个技能），参数校验、资源锁、感知前提都由 Go2Agent 负责；
-- `stop` → 执行 `stop` 技能（取消正在运行的技能并 StopMove）；
+- `stop` / `damp` → 取消正在运行的技能后直接调用 SDK，不排技能资源锁；
 - 摇杆 `move` 是逐帧速度采样，没有对应的有限时长技能：先取消正在运行的技能，再调用
-  `UnitreeGo2Adapter.move_velocity`（Go2 移动技能内部也是这样刷新速度的）。
+  `UnitreeGo2Adapter.move_velocity`（Go2 移动技能内部也是这样刷新速度的）；
+- 技能内部发出的速度同样受服务器策略与速度档位限制（`_SpeedCappedRobot`）。
 
 UnitreeGo2Adapter 是进程内唯一的 DDS 所有者；不要同时运行 Go2Agent 自己的 app.api / app.main。
 """
@@ -19,6 +20,7 @@ from typing import Any
 from ..config import Settings, env, flag
 from ..protocol import Pose, Telemetry
 from .base import AdapterError, CameraFrame, RobotBackend, VelocityLimits
+from .unitree_lowstate import LowStateReader
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +46,29 @@ MODE_SKILLS = {
 }
 
 
+# 取消技能时最多等这么久；技能清理卡住也不能拖住停止
+CANCEL_WAIT_S = 0.5
+
+
+class _SpeedCappedRobot:
+    """交给技能使用的 robot：技能自带的速度也受当前限速约束，其余调用原样转发。"""
+
+    def __init__(self, adapter: "UnitreeAdapter") -> None:
+        self._adapter = adapter
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._adapter.robot, name)
+
+    async def move_velocity(self, forward_m_s: float, lateral_m_s: float, yaw_rad_s: float) -> None:
+        def clamp(v: float, limit: float) -> float:
+            return max(-limit, min(limit, v))
+
+        fwd, lat, yaw = self._adapter.velocity_cap
+        await self._adapter.robot.move_velocity(
+            clamp(forward_m_s, fwd), clamp(lateral_m_s, lat), clamp(yaw_rad_s, yaw)
+        )
+
+
 def create(settings: Settings) -> RobotBackend:
     defaults = GO2AGENT_DEFAULT_LIMITS
     return UnitreeAdapter(
@@ -59,6 +84,8 @@ def create(settings: Settings) -> RobotBackend:
         video_enabled=settings.video_enabled,
         video_fps=settings.video_fps,
         lidar_enabled=settings.lidar_enabled,
+        lowstate_enabled=flag("UNITREE_LOWSTATE", True),
+        sdk_timeout_s=float(env("UNITREE_SDK_TIMEOUT", 2.0)),
     )
 
 
@@ -77,6 +104,8 @@ class UnitreeAdapter(RobotBackend):
         video_enabled: bool = False,
         video_fps: int = 10,
         lidar_enabled: bool = False,
+        lowstate_enabled: bool = False,
+        sdk_timeout_s: float = 2.0,
     ) -> None:
         try:
             from core.runtime import SkillRuntime
@@ -94,7 +123,9 @@ class UnitreeAdapter(RobotBackend):
         self._lidar = None
         self._lidar_frame = None
         self._lidar_sent = -1
+        self._lowstate = LowStateReader() if lowstate_enabled and not simulated else None
         self.limits = limits
+        self.velocity_cap = (limits.forward_m_s, limits.lateral_m_s, limits.yaw_rad_s)
         if simulated:
             self.robot = SimulatedRobotAdapter()
         else:
@@ -102,12 +133,13 @@ class UnitreeAdapter(RobotBackend):
                 UnitreeGo2Config(
                     network_interface=network_interface,
                     domain_id=domain_id,
+                    timeout_s=sdk_timeout_s,
                     max_forward_m_s=limits.forward_m_s,
                     max_lateral_m_s=limits.lateral_m_s,
                     max_yaw_rad_s=limits.yaw_rad_s,
                 )
             )
-        self.runtime = SkillRuntime(self.robot)
+        self.runtime = SkillRuntime(_SpeedCappedRobot(self))
         register_go2_skills(self.runtime)
         self._mode = "stand"
 
@@ -116,6 +148,12 @@ class UnitreeAdapter(RobotBackend):
     async def connect(self) -> None:
         if not self._simulated:
             await self._native(self.robot.connect())
+        if self._lowstate is not None:
+            try:
+                await asyncio.to_thread(self._lowstate.start)
+            except Exception:
+                self._lowstate = None
+                log.warning("未能订阅 rt/lowstate，电量与关节温度不可用", exc_info=True)
         if self._video_enabled:
             try:
                 from perception.go2_front import Go2FrontCamera
@@ -139,6 +177,9 @@ class UnitreeAdapter(RobotBackend):
                 log.exception("Go2Agent 雷达初始化失败")
 
     async def close(self) -> None:
+        if self._lowstate is not None:
+            await asyncio.to_thread(self._lowstate.close)
+            self._lowstate = None
         if self._lidar is not None:
             await asyncio.to_thread(self._lidar.close)
             self._lidar = None
@@ -239,18 +280,34 @@ class UnitreeAdapter(RobotBackend):
                 f"{name}: {result.message or result.status.value}" + (f" ({code})" if code else "")
             )
 
+    def set_velocity_cap(self, forward_m_s: float, lateral_m_s: float, yaw_rad_s: float) -> None:
+        self.velocity_cap = (forward_m_s, lateral_m_s, yaw_rad_s)
+
+    async def _cancel_skills(self) -> None:
+        """取消正在运行或排队的技能；到时限就继续，由调用方的停止指令兜底。"""
+        task = asyncio.ensure_future(self.runtime.cancel_active())
+        done, _ = await asyncio.wait({task}, timeout=CANCEL_WAIT_S)
+        if not done:
+            log.warning("技能取消超过 %.1f 秒未完成，继续执行停止", CANCEL_WAIT_S)
+        elif task.exception() is not None:
+            log.warning("取消技能失败：%s", task.exception())
+
+    async def prepare_move(self) -> None:
+        # 遥操作接管：中断正在执行的技能（舞蹈、跟随等），避免争用 mobile_base
+        await self.runtime.cancel_active()
+
     async def move(self, vx: float, vy: float, wz: float) -> None:
         if not all(math.isfinite(v) for v in (vx, vy, wz)):
             raise AdapterError("速度必须是有限数")
-        # 遥操作接管：中断正在执行的技能（舞蹈、跟随等），避免争用 mobile_base
-        await self.runtime.cancel_active()
         await self._native(self.robot.move_velocity(vx, vy, wz))
 
     async def stop(self) -> None:
-        await self._skill("stop")
+        # 不走 stop 技能：它要排队等 mobile_base 资源锁，可能被后到的技能抢先
+        await self._cancel_skills()
+        await self._native(self.robot.stop())
 
     async def damp(self) -> None:
-        await self.runtime.cancel_active()
+        await self._cancel_skills()
         await self._native(self.robot.execute_loco_action("damp"))
         self._mode = "damp"
 
@@ -274,9 +331,19 @@ class UnitreeAdapter(RobotBackend):
             v = tuple(d.get(key) or ())
             return (float(v[0]), float(v[1]), float(v[2])) if len(v) >= 3 else (0.0, 0.0, 0.0)
 
+        low = self._lowstate.latest() if self._lowstate is not None else None
+        unavailable = ["battery", "voltage", "current", "wz", "acc", "joint_temps", "foot_forces"]
+        if low is not None:
+            unavailable = [k for k in unavailable if low.get(k) is None]
+        low = low or {}
         vel, rpy, pos = triple("velocity_m_s"), triple("rpy_rad"), triple("position_m")
         return Telemetry(
-            battery=None,  # TODO：Go2Agent 未订阅 rt/lowstate
+            battery=low.get("battery"),
+            voltage=low.get("voltage"),
+            current=low.get("current"),
+            wz=low.get("wz") or 0.0,
+            joint_temps=low.get("joint_temps") or [],
+            foot_forces=low.get("foot_forces") or [],
             vx=vel[0],
             vy=vel[1],
             roll=rpy[0],
@@ -290,7 +357,10 @@ class UnitreeAdapter(RobotBackend):
                 "gait_type": d.get("gait_type"),
                 "error_code": d.get("error_code"),
                 "hardware": state.hardware,
-                "unavailable": ["battery", "voltage", "current", "wz", "acc"],
+                "unavailable": unavailable,
+                **({"acc": low["acc"]} if low.get("acc") else {}),
+                **({"battery_temp": low["battery_temp"]} if low.get("battery_temp") is not None else {}),
+                **({"battery_cycles": low["cycles"]} if low.get("cycles") is not None else {}),
                 "lidar": self.lidar_info(),
             },
         )

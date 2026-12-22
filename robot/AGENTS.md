@@ -21,7 +21,8 @@ uv add <pkg>               # 加依赖只用 uv，不要用 pip，不要手写 r
 src/uniagent/
   protocol.py        与 server/crates/protocol/src/lib.rs 一一对应的消息模型（改动必须两边同步）
   config.py          环境变量配置
-  controller.py      安全核心：急停、限幅、300 ms 看门狗、断线停止 —— 所有指令必经
+  controller.py      安全核心：急停、限幅、300 ms 看门狗、断线停止、停止失败重试 —— 所有指令必经
+  notify.py          systemd 看门狗心跳
   link.py            外连服务器、hello / welcome、遥测循环、指令回执、指数退避重连
   api.py             FastAPI：/health /info /skills /telemetry /commands /estop
   adapters/
