@@ -211,6 +211,7 @@ pub fn router(state: AppState) -> Router {
             "/alert-channels",
             get(alerts::get_channels).put(alerts::put_channels),
         )
+        .route("/alert-channels/test", post(alerts::test_channel))
         .route(
             "/on-call",
             get(alerts::get_on_call).put(alerts::put_on_call),

@@ -44,6 +44,11 @@ impl Mailer {
         Ok(Self { transport, from })
     }
 
+    /// 是否配置了发信服务器；没有时邮件只写日志
+    pub fn configured(&self) -> bool {
+        self.transport.is_some()
+    }
+
     /// 发送纯文本邮件。发送失败返回 502（给人看的提示），细节写日志
     pub async fn send(&self, to: &str, subject: &str, body: String) -> AppResult<()> {
         let to_box: Mailbox = to
@@ -56,7 +61,8 @@ impl Mailer {
         let msg = Message::builder()
             .from(self.from.clone())
             .to(to_box)
-            .subject(subject)
+            // 告警标题来自用户输入，换行会破坏邮件头
+            .subject(subject.replace(|c: char| c.is_control(), " "))
             .header(ContentType::TEXT_PLAIN)
             .body(body)
             .map_err(|e| AppError::Internal(e.into()))?;

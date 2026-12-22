@@ -70,9 +70,13 @@ fn config() -> Config {
 
 impl Server {
     async fn start(db: PgPool) -> Self {
+        Self::start_with(db, config()).await
+    }
+
+    async fn start_with(db: PgPool, cfg: Config) -> Self {
         // reqwest 用 rustls 且不自带加密实现，重复安装会返回错误，忽略即可
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let st = app::state_from(db, Arc::new(config())).await.unwrap();
+        let st = app::state_from(db, Arc::new(cfg)).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = app::app(st.clone()).into_make_service_with_connect_info::<SocketAddr>();
@@ -581,4 +585,226 @@ async fn mission_pauses_when_robot_cannot_navigate(db: PgPool) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("不支持导航的机器人应当让任务暂停");
+}
+
+/// 地图：校验输入，还有任务或围栏在用时不能删
+#[sqlx::test(migrations = "../../migrations")]
+async fn maps_are_validated_and_protected(db: PgPool) {
+    let s = Server::start(db).await;
+    let admin = s.user("admin", "admin", &[]).await;
+    let viewer = s.user("viewer", "viewer", &[]).await;
+    let map =
+        json!({ "id": "hall", "name": "大厅", "width_m": 40, "height_m": 20, "origin": [-10, -5] });
+    assert_eq!(s.call(&viewer, "POST", "/maps", map.clone()).await.0, 403);
+    for (k, v) in [
+        ("id", json!("a/b")),
+        ("name", json!(" ")),
+        ("origin", json!([1])),
+        ("width_m", json!(0)),
+    ] {
+        let mut bad = map.clone();
+        bad[k] = v;
+        assert_eq!(s.call(&admin, "POST", "/maps", bad).await.0, 400, "{k}");
+    }
+    assert_eq!(s.call(&admin, "POST", "/maps", map.clone()).await.0, 201);
+    assert_eq!(s.call(&admin, "POST", "/maps", map).await.0, 409);
+
+    let task = json!({ "name": "巡检", "map_id": "hall" });
+    let (code, m) = s.call(&admin, "POST", "/missions", task).await;
+    assert_eq!(code, 201, "{m}");
+    let (code, e) = s.call(&admin, "DELETE", "/maps/hall", Value::Null).await;
+    assert_eq!(code, 409);
+    assert!(e["error"]["message"].as_str().unwrap().contains("1 个任务"));
+    let path = format!("/missions/{}", m["id"].as_str().unwrap());
+    assert_eq!(s.call(&admin, "DELETE", &path, Value::Null).await.0, 204);
+    assert_eq!(
+        s.call(&admin, "DELETE", "/maps/hall", Value::Null).await.0,
+        204
+    );
+}
+
+/// 动作编排：错误的编排存不进去；执行时动作真的发到机器人，急停会打断
+#[sqlx::test(migrations = "../../migrations")]
+async fn choreography_is_checked_played_and_interrupted(db: PgPool) {
+    let s = Server::start(db).await;
+    s.device("a").await;
+    let admin = s.user("admin", "admin", &[]).await;
+    let robot = Robot::connect(&s, "a", false).await;
+    let (code, f) = s
+        .call(
+            &admin,
+            "POST",
+            "/fleet-sessions?start=true",
+            json!({ "title": "测试", "device_ids": ["a"] }),
+        )
+        .await;
+    assert_eq!(code, 201, "{f}");
+    let path = format!("/fleet-sessions/{}", f["id"].as_str().unwrap());
+    let act = |start: u64, end: u64, kind: &str, action: &str| json!({ "device_id": "a", "start_ms": start, "end_ms": end, "kind": kind, "action": action });
+    for bad in [
+        json!([act(0, 500, "pose", "跳舞")]),
+        json!([
+            act(0, 500, "pose", "站立"),
+            act(400, 900, "move", "前进 1 m")
+        ]),
+        json!([act(500, 500, "pose", "站立")]),
+    ] {
+        let (code, e) = s
+            .call(&admin, "PATCH", &path, json!({ "timeline": bad }))
+            .await;
+        assert_eq!(code, 400, "{e}");
+    }
+    let good = json!([
+        act(0, 200, "pose", "站立"),
+        act(200, 20_000, "move", "前进 1 m")
+    ]);
+    let (code, f) = s
+        .call(&admin, "PATCH", &path, json!({ "timeline": good }))
+        .await;
+    assert_eq!(code, 200, "{f}");
+    assert_eq!(f["timeline_length_ms"], 20_000);
+
+    let play = format!("{path}/play");
+    let (code, f) = s.call(&admin, "POST", &play, json!({})).await;
+    assert_eq!(code, 200, "{f}");
+    assert!(f["playback_started_at"].is_string());
+    assert_eq!(s.call(&admin, "POST", &play, json!({})).await.0, 409);
+    eventually("收到站立和移动", || {
+        robot.got("set_mode") && robot.got("move")
+    })
+    .await;
+
+    let estop = json!({ "active": true });
+    assert_eq!(
+        s.call(&admin, "POST", "/devices/a/estop", estop).await.0,
+        200
+    );
+    eventually("收到急停", || robot.got("estop")).await;
+    for _ in 0..100 {
+        let (_, f) = s.call(&admin, "GET", &path, Value::Null).await;
+        if f["playback_started_at"].is_null() {
+            assert_eq!(f["last_receipt"]["acks"][0]["ok"], false);
+            let moves = robot.kinds().iter().filter(|k| *k == "move").count();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let after = robot.kinds().iter().filter(|k| *k == "move").count();
+            assert_eq!(moves, after, "急停后还在发移动指令");
+            assert_eq!(s.call(&admin, "POST", &play, json!({})).await.0, 423);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("急停没有中止编排");
+}
+
+/// 只会收信的 SMTP 服务器：返回收到的「收件人 + 正文」
+async fn smtp_server() -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("smtp://{}", listener.local_addr().unwrap());
+    let mails: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let out = mails.clone();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let mails = mails.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut lines = BufReader::new(r).lines();
+                w.write_all(b"220 test\r\n").await.unwrap();
+                let (mut to, mut body, mut data) = (String::new(), String::new(), false);
+                while let Ok(Some(l)) = lines.next_line().await {
+                    if data && l != "." {
+                        body.push_str(&l);
+                        body.push('\n');
+                        continue;
+                    }
+                    let reply = if data {
+                        data = false;
+                        mails
+                            .lock()
+                            .unwrap()
+                            .push((std::mem::take(&mut to), std::mem::take(&mut body)));
+                        "250 ok"
+                    } else if l.starts_with("DATA") {
+                        data = true;
+                        "354 go"
+                    } else if l.starts_with("RCPT TO:<bad@") {
+                        "550 no such user"
+                    } else {
+                        if let Some(a) = l.strip_prefix("RCPT TO:") {
+                            to = a.to_owned();
+                        }
+                        "250 ok"
+                    };
+                    let _ = w.write_all(format!("{reply}\r\n").as_bytes()).await;
+                }
+            });
+        }
+    });
+    (url, out)
+}
+
+/// 邮件渠道：没配置发信时不能用；配置后测试消息和真实告警都要寄到，非管理员看不到地址
+#[sqlx::test(migrations = "../../migrations")]
+async fn email_channel_delivers(db: PgPool) {
+    let plain = Server::start(db.clone()).await;
+    plain.device("a").await;
+    let admin = plain.user("admin", "admin", &[]).await;
+    let viewer = plain.user("viewer", "viewer", &["a"]).await;
+    let channel = |to: Value| json!([{ "name": "邮件", "min_severity": "warning", "kind": "email", "to": to }]);
+    let good = channel(json!(["ops@example.com"]));
+    let put = |s: &Server, v: Value| {
+        let (http, url, token) = (
+            s.http.clone(),
+            format!("http://{}/api/v1/alert-channels", s.addr),
+            admin.token.clone(),
+        );
+        async move {
+            let r = http.put(url).bearer_auth(token).json(&v).send().await;
+            r.unwrap().status().as_u16()
+        }
+    };
+    assert_eq!(put(&plain, good.clone()).await, 400, "没有 SMTP_URL");
+
+    let (smtp, mails) = smtp_server().await;
+    let mut cfg = config();
+    cfg.smtp_url = Some(smtp);
+    let s = Server::start_with(db, cfg).await;
+    assert_eq!(put(&s, good).await, 200);
+    let (_, seen) = s.call(&viewer, "GET", "/alert-channels", Value::Null).await;
+    assert!(!seen.to_string().contains("ops@example.com"), "{seen}");
+    assert_eq!(seen[0]["to_count"], 1);
+
+    let test = json!({ "name": "邮件" });
+    let path = "/alert-channels/test";
+    assert_eq!(s.call(&viewer, "POST", path, test.clone()).await.0, 403);
+    assert_eq!(s.call(&admin, "POST", path, test.clone()).await.0, 204);
+    assert_eq!(mails.lock().unwrap().len(), 1);
+    assert!(mails.lock().unwrap()[0].0.contains("ops@example.com"));
+
+    let alert: Uuid = sqlx::query_scalar(
+        "INSERT INTO alerts (severity, title, device_id) VALUES ('critical', '电机过热', 'a')
+         RETURNING id",
+    )
+    .fetch_one(&s.st.db)
+    .await
+    .unwrap();
+    uniconsole_server::services::notify::alert_raised(&s.st, alert).await;
+    assert_eq!(mails.lock().unwrap().len(), 2);
+    let timeline = |v: Value| v["events"].to_string();
+    let (_, v) = s
+        .call(&admin, "GET", &format!("/alerts/{alert}"), Value::Null)
+        .await;
+    assert!(timeline(v).contains("已通过「邮件」通知"));
+
+    // 有人收不到时要说清楚，不能算成功
+    let mixed = channel(json!(["ops@example.com", "bad@example.com"]));
+    assert_eq!(put(&s, mixed).await, 200);
+    let (code, e) = s.call(&admin, "POST", path, test).await;
+    assert_eq!(code, 502);
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2 人中有 1 人")
+    );
 }

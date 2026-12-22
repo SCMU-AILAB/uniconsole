@@ -328,6 +328,8 @@ Receipt = {"label": "同步站立", "sent_at": "…", "schedule_offset_ms": 200,
 - 全局急停时所有进行中的会话 `paused = true`，此时运动类同步指令 409；急停解除后需要 `PATCH {paused: false}` 恢复（急停中恢复 423）。
 - `schedule_offset_ms`：各设备在同一时刻执行时相对发出时刻的偏移，取最慢回执向上取整到 50 ms。
 - 变化推送 `changed: fleet_sessions` / `changed: fleet_presets`。
+- **保存编排**（POST / PATCH 的 `timeline`）时就检查，不合格返回 400：最多 200 个动作、总长 10 分钟，
+  结束要晚于开始，同一台设备的动作不能重叠，动作要能识别。
 - **时间轴播放**：`action` 按 `kind` 翻译——
   `pose`：站立 / 趴下 / 平衡站立 / 行走 / 爬楼梯 / 阻尼 / 恢复站立（或 stand、down 等模式名）→ `set_mode`；
   `move`：「前进 3 m」「后退 1.5 m」「左移 / 右移 1 m」「左转 / 右转 90°」→ 块内以 10 Hz 下发 `move`，速度 = 距离 / 块时长
@@ -413,15 +415,17 @@ AlertEvent = {"id": 1, "alert_id": "…", "at": "…", "tone": "critical|warning
 | GET | /alerts/{id}/history | 指标曲线 `{metric, metric_label, threshold, from, to, min_y, max_y, values: [{ts, v}]}`：触发前 30 分钟到关闭（或现在，最多触发后 2 小时） |
 | GET / POST | /alert-rules | `{name, metric, metric_label?, op: > < >= <=, threshold, duration_secs, severity, auto_action?, enabled?}` |
 | PATCH / DELETE | /alert-rules/{id} | `PATCH {enabled}` 用于开关；`auto_action: null` 清除；变化推送 `changed: alert_rules` |
-| GET / PUT | /alert-channels | `[{name, min_severity, kind?, url?, format?}]`（PUT 仅管理员），见下 |
+| GET / PUT | /alert-channels | `[{name, min_severity, kind?, url?, format?, to?}]`（PUT 仅管理员，`name` 不能重复），见下 |
+| POST | /alert-channels/test | `{name}` 给已保存的渠道发一条测试消息（仅管理员）→ 204；发送失败 502，`message` 写明原因 |
 | GET / PUT | /on-call | `{weeks: [成员 id], escalate_after_secs, escalate_to_id}`，`weeks[0]` 是本周值班人（PUT 仅管理员） |
 
 **通知与升级**：
-- 渠道 `kind`：`in_app`（缺省，应用内推送，靠 WS `alert`）或 `webhook`：告警达到 `min_severity` 时 POST 到 `url`，
+- 渠道 `kind`：`in_app`（缺省，应用内推送，靠 WS `alert`）、`webhook` 或 `email`。`webhook`：告警达到 `min_severity` 时 POST 到 `url`，
   `format` 为 `json`（缺省，`{text, alert}`）/ `feishu` / `dingtalk` / `wecom` / `slack`（纯文本消息）。
-  非管理员 GET 时 `url` 只显示协议和主机（地址里通常带密钥）。
+  `email`：发给 `to`（1–20 个邮箱）里的每个人，各收到单独一封；服务器没有配置 `SMTP_URL` 时 PUT 返回 400。
+  非管理员 GET 时 `url` 只显示协议和主机（地址里通常带密钥），`to` 换成人数 `to_count`。
 - 告警触发（warning 及以上）时给本周值班人发 `notice`。
-- 超过 `escalate_after_secs` 仍是 `open`（未确认、未静默）的告警升级一次：给 `escalate_to_id` 发 `notice`，再走一遍 webhook。
+- 超过 `escalate_after_secs` 仍是 `open`（未确认、未静默）的告警升级一次：给 `escalate_to_id` 发 `notice`，再走一遍 webhook 和邮件渠道。
 - 每次通知、失败原因、升级都写进告警时间线（`tone: neutral`），并推 `changed: alerts`。
 
 `PATCH /alerts/{id}` 的操作（观察者 403）：
@@ -465,8 +469,8 @@ ScheduleEntry = {"id": 1, "device_id": "robot-01", "start": "…", "end": "…",
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | /maps | `Map[]` |
-| GET / PATCH / DELETE | /maps/{id} | 编辑：管理员 / 设备管理者 |
-| POST | /maps | 登记地图 `{id, name, short_name?, width_m, height_m, origin?, resolution_cm?, areas?, chargers?}` |
+| GET / PATCH / DELETE | /maps/{id} | 编辑：管理员 / 设备管理者；还有任务或围栏在用时 DELETE 返回 409 |
+| POST | /maps | 登记地图 `{id, name, short_name?, width_m, height_m, origin?, resolution_cm?, areas?, chargers?}`；`id` 要与机器人遥测的 `map_id` 一致，只能用字母、数字、`-` `_` `.`，重复 409 |
 | POST | /maps/{id}/chargers | `{x, y}` 手动标注充电桩 → `Map` |
 | POST | /maps/{id}/remap | 重新建图 → **501**（需要机器人端 SLAM） |
 | GET / POST | /missions | 新建只需 `{name, map_id}`，其余默认 |

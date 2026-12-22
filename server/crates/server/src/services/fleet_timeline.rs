@@ -123,6 +123,75 @@ pub fn skill_for(action: &str, skills: &[Value]) -> Option<String> {
         })
 }
 
+/// 一次编排最多多少个动作、多长时间
+const MAX_ACTIONS: usize = 200;
+const MAX_LENGTH_MS: u64 = 10 * 60 * 1000;
+
+/// 保存时检查时间：数量、时长有上限，同一台设备的动作不能重叠（两条速度指令会互相打架）
+pub fn validate_times(timeline: &Value) -> AppResult<()> {
+    let Some(items) = timeline.as_array() else {
+        return Err(AppError::bad_request("timeline 必须是数组"));
+    };
+    if items.len() > MAX_ACTIONS {
+        return Err(AppError::bad_request(format!(
+            "一次编排最多 {MAX_ACTIONS} 个动作"
+        )));
+    }
+    let mut spans: HashMap<&str, Vec<(u64, u64, &str)>> = HashMap::new();
+    for it in items {
+        let action = it["action"].as_str().unwrap_or_default();
+        let (Some(device), Some(start), Some(end)) = (
+            it["device_id"].as_str(),
+            it["start_ms"].as_u64(),
+            it["end_ms"].as_u64(),
+        ) else {
+            return Err(AppError::bad_request(
+                "每个动作都需要 device_id、start_ms、end_ms",
+            ));
+        };
+        if end <= start || end > MAX_LENGTH_MS {
+            return Err(AppError::bad_request(format!(
+                "「{action}」的时间不对：结束要晚于开始，整个编排最长 10 分钟"
+            )));
+        }
+        spans.entry(device).or_default().push((start, end, action));
+    }
+    for list in spans.values_mut() {
+        list.sort();
+        if let Some(w) = list.windows(2).find(|w| w[1].0 < w[0].1) {
+            return Err(AppError::bad_request(format!(
+                "同一台设备的「{}」和「{}」时间重叠",
+                w[0].2, w[1].2
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 设备上报的技能目录
+async fn skills_of(st: &AppState, devices: &[String]) -> AppResult<HashMap<String, Vec<Value>>> {
+    let rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT id, COALESCE(meta->'skills', '[]'::jsonb) FROM devices WHERE id = ANY($1)",
+    )
+    .bind(devices)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, v)| (id, v.as_array().cloned().unwrap_or_default()))
+        .collect())
+}
+
+/// 保存前检查整条时间轴；空数组 = 清空编排
+pub async fn validate(st: &AppState, timeline: &Value, devices: &[String]) -> AppResult<()> {
+    validate_times(timeline)?;
+    let mine = |it: &Value| devices.iter().any(|d| it["device_id"] == d.as_str());
+    if timeline.as_array().is_some_and(|a| a.iter().any(mine)) {
+        compile(timeline, devices, &skills_of(st, devices).await?)?;
+    }
+    Ok(())
+}
+
 /// 把时间轴翻译成可执行的步骤；无法识别的动作全部列出返回 400
 pub fn compile(
     timeline: &Value,
@@ -235,16 +304,7 @@ impl TimelinePlayer {
         if s.paused || s.device_ids.iter().any(|d| st.estop.is_active(d)) {
             return Err(AppError::EstopActive);
         }
-        let rows: Vec<(String, Value)> = sqlx::query_as(
-            "SELECT id, COALESCE(meta->'skills', '[]'::jsonb) FROM devices WHERE id = ANY($1)",
-        )
-        .bind(&s.device_ids)
-        .fetch_all(&st.db)
-        .await?;
-        let skills: HashMap<String, Vec<Value>> = rows
-            .into_iter()
-            .map(|(id, v)| (id, v.as_array().cloned().unwrap_or_default()))
-            .collect();
+        let skills = skills_of(st, &s.device_ids).await?;
         let steps: Vec<Step> = compile(&s.timeline, &s.device_ids, &skills)?
             .into_iter()
             .filter(|st| {
@@ -435,6 +495,24 @@ mod tests {
         let (_, _, wz) = movement("右转 90°", 2.0).unwrap();
         assert!((wz + std::f32::consts::FRAC_PI_4).abs() < 1e-6);
         assert!(movement("原地等待", 1.0).is_none());
+    }
+
+    #[test]
+    fn checks_times() {
+        let item = |device: &str, start: u64, end: u64| json!({"device_id": device, "start_ms": start, "end_ms": end, "action": "站立", "kind": "pose"});
+        let ok = |v: Vec<Value>| validate_times(&json!(v)).is_ok();
+        assert!(ok(vec![]));
+        assert!(ok(vec![
+            item("a", 1000, 2000),
+            item("a", 0, 1000),
+            item("b", 500, 1500)
+        ]));
+        assert!(!ok(vec![item("a", 0, 1001), item("a", 1000, 2000)]));
+        assert!(!ok(vec![item("a", 1000, 1000)]));
+        assert!(!ok(vec![item("a", 0, MAX_LENGTH_MS + 1)]));
+        assert!(!ok(vec![item("a", 0, 1); MAX_ACTIONS + 1]));
+        assert!(!ok(vec![json!({"device_id": "a"})]));
+        assert!(validate_times(&json!({})).is_err());
     }
 
     #[test]

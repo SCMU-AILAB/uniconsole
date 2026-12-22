@@ -68,6 +68,15 @@ fn validate_map(m: &UpsertMap) -> AppResult<()> {
             return Err(AppError::bad_request(format!("{n} 必须是正数（米）")));
         }
     }
+    if m.name.as_ref().is_some_and(|n| n.trim().is_empty()) {
+        return Err(AppError::bad_request("地图名称不能为空"));
+    }
+    if m.origin.as_ref().is_some_and(|o| {
+        !o.as_array()
+            .is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_number))
+    }) {
+        return Err(AppError::bad_request("origin 必须是 [x, y]（米）"));
+    }
     if m.areas.as_ref().is_some_and(|a| !a.is_array())
         || m.chargers.as_ref().is_some_and(|a| !a.is_array())
     {
@@ -88,6 +97,22 @@ pub async fn create_map(
     else {
         return Err(AppError::bad_request("id、name、width_m、height_m 必填"));
     };
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(AppError::bad_request(
+            "地图 ID 只能用字母、数字、「-」「_」和「.」",
+        ));
+    }
+    let used: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM maps WHERE id = $1)")
+        .bind(&id)
+        .fetch_one(&st.db)
+        .await?;
+    if used {
+        return Err(AppError::conflict(format!("地图 ID「{id}」已存在")));
+    }
     let m: Map = sqlx::query_as(
         "INSERT INTO maps (id, name, short_name, width_m, height_m, origin, resolution_cm, areas, chargers)
          VALUES ($1, $2, COALESCE($3, $2), $4, $5, COALESCE($6, '[0, 0]'::jsonb), COALESCE($7, 5),
@@ -163,6 +188,19 @@ pub async fn delete_map(
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
     user.require(Perm::EditMaps)?;
+    // 任务和围栏都按地图坐标记录，地图没了它们在界面上看不到，却仍会执行
+    let (missions, zones): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM missions WHERE map_id = $1),
+                (SELECT count(*) FROM zones WHERE map_id = $1)",
+    )
+    .bind(&id)
+    .fetch_one(&st.db)
+    .await?;
+    if missions + zones > 0 {
+        return Err(AppError::conflict(format!(
+            "这张地图上还有 {missions} 个任务、{zones} 个围栏，请先删除它们"
+        )));
+    }
     let name: Option<String> = sqlx::query_scalar("DELETE FROM maps WHERE id = $1 RETURNING name")
         .bind(&id)
         .fetch_optional(&st.db)

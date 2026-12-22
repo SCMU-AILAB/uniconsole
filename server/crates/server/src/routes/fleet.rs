@@ -26,6 +26,7 @@ use crate::{
         control::{self, Actor},
         events,
         fleet::{changed, end_session, load, session_label, stop_devices},
+        fleet_timeline,
     },
     state::AppState,
 };
@@ -139,6 +140,9 @@ pub async fn create(
     }
     let ids = req.device_ids.clone().unwrap_or_default();
     check_devices(&st, &user, &ids).await?;
+    if let Some(t) = &req.timeline {
+        fleet_timeline::validate(&st, t, &ids).await?;
+    }
     let s: FleetSession = sqlx::query_as(
         "INSERT INTO fleet_sessions (name, owner_id, device_ids, formation, spacing, timeline, preset_id,
                                      control_mode, clock_sync, lost_link_action)
@@ -261,6 +265,11 @@ pub async fn update(
 ) -> AppResult<Json<FleetSession>> {
     let s = load(&st, id).await?;
     ensure_owner(&user, &s)?;
+    // 先检查编排再动控制权，失败时会话保持原样
+    if let Some(t) = &req.timeline {
+        let ids = req.device_ids.as_ref().unwrap_or(&s.device_ids);
+        fleet_timeline::validate(&st, t, ids).await?;
+    }
 
     if let Some(ids) = &req.device_ids {
         check_devices(&st, &user, ids).await?;

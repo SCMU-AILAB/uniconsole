@@ -1,5 +1,5 @@
 //! 告警中心（Alerts.dc.html）：告警列表 / 详情 / 处理、规则、通知渠道与值班。
-//! TODO：通知渠道的实际发送（邮件 / 企业微信 / 飞书 / 短信 / APNs）。
+//! 渠道的发送见 `services::notify`。TODO：短信、APNs / FCM。
 
 use axum::{
     Json,
@@ -557,7 +557,8 @@ pub async fn get_channels(State(st): State<AppState>, user: AuthUser) -> AppResu
     }))
 }
 
-/// PUT /alert-channels（仅管理员）：`[{name, min_severity, kind?: in_app|webhook, url?, format?}]`
+/// PUT /alert-channels（仅管理员）：
+/// `[{name, min_severity, kind?: in_app|webhook|email, url?, format?, to?}]`
 pub async fn put_channels(
     State(st): State<AppState>,
     user: AuthUser,
@@ -565,6 +566,11 @@ pub async fn put_channels(
 ) -> AppResult<Json<Value>> {
     user.require(Perm::ManageMembers)?;
     notify::validate_channels(&v).map_err(AppError::bad_request)?;
+    if notify::uses_email(&v) && !st.mailer.configured() {
+        return Err(AppError::bad_request(
+            "服务器没有配置 SMTP_URL，不能使用邮件渠道",
+        ));
+    }
     settings::put(&st, "alert_channels", &v).await?;
     audit::record(
         &st,
@@ -578,6 +584,31 @@ pub async fn put_channels(
     st.hub
         .publish(ServerEvent::changed("alert_channels", None::<String>));
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+pub struct TestChannel {
+    pub name: String,
+}
+
+/// POST /alert-channels/test（仅管理员）：给已保存的渠道发一条测试消息
+pub async fn test_channel(
+    State(st): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<TestChannel>,
+) -> AppResult<StatusCode> {
+    user.require(Perm::ManageMembers)?;
+    notify::send_test(&st, &req.name).await?;
+    audit::record(
+        &st,
+        &user,
+        audit::Kind::Config,
+        format!("测试通知渠道「{}」", req.name),
+        "通知渠道",
+        json!({}),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn get_on_call(State(st): State<AppState>, _user: AuthUser) -> AppResult<Json<Value>> {
