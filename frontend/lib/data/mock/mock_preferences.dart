@@ -60,6 +60,31 @@ class MockPreferencesRepository implements PreferencesRepository {
   }
 
   @override
+  bool get supportsGamepad => true;
+
+  @override
+  Future<TwoFactorSetup> beginTwoFactor() async => const TwoFactorSetup(
+    secret: 'JBSWY3DPEHPK3PXP',
+    url: 'otpauth://totp/UniConsole:demo?secret=JBSWY3DPEHPK3PXP',
+  );
+
+  void _checkCode(String code) {
+    if (!RegExp(r'^\d{6}$').hasMatch(code)) throw StateError('验证码错误');
+  }
+
+  @override
+  Future<void> confirmTwoFactor(String code) async {
+    _checkCode(code);
+    await update((p) => p.copyWith(twoFactor: true));
+  }
+
+  @override
+  Future<void> disableTwoFactor(String code) async {
+    _checkCode(code);
+    await update((p) => p.copyWith(twoFactor: false));
+  }
+
+  @override
   Stream<GamepadInfo?> watchGamepad() => _gamepad.watch();
 
   @override
@@ -78,6 +103,20 @@ class MockPreferencesRepository implements PreferencesRepository {
 
   @override
   Stream<List<ApiToken>> watchTokens() => _tokens.watch();
+
+  @override
+  Future<String> createToken(String name) async {
+    _tokens.value = [
+      ApiToken(
+        id: 'token-${_tokens.value.length + 1}-$name',
+        name: name,
+        detail: '刚刚创建',
+      ),
+      ..._tokens.value,
+    ];
+    world.log('新建 API 令牌「$name」');
+    return 'demo-token';
+  }
 
   @override
   Future<void> revokeToken(String id) async {

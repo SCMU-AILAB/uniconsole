@@ -20,6 +20,7 @@ class MockFleetRepository implements FleetRepository {
   late final _sessions = MockStore<List<FleetSession>>([
     for (final s in MockData.sessions)
       FleetSession(
+        clockSkew: const Duration(milliseconds: 3),
         id: s.id,
         number: s.number,
         title: s.title,
@@ -66,6 +67,9 @@ class MockFleetRepository implements FleetRepository {
   }
 
   @override
+  bool get supportsFormationMotion => true;
+
+  @override
   Stream<List<FleetSession>> watchSessions() => _sessions.watch();
 
   @override
@@ -96,6 +100,7 @@ class MockFleetRepository implements FleetRepository {
       );
     }
     final s = FleetSession(
+      clockSkew: const Duration(milliseconds: 3),
       id: id,
       number: _nextNumber++,
       title: preset?.name ?? '临时联调',
@@ -162,6 +167,10 @@ class MockFleetRepository implements FleetRepository {
     _require(sessionId);
     _update(sessionId, (s) => s.copyWith(formation: formation));
   }
+
+  @override
+  Future<void> resume(String sessionId) async =>
+      _update(sessionId, (s) => s.copyWith(paused: false));
 
   @override
   Future<FleetReceipt> send(

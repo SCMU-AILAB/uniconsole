@@ -10,7 +10,7 @@ import 'mock_store.dart';
 /// 安全策略（API `/safety`、`/zones`）。
 ///
 /// 全局急停：所有在线设备进入急停（阻尼），所有联调会话暂停。任何人可以触发；
-/// 「急停解除需管理者确认」打开时只有平台管理员和设备管理者可以解除。
+/// 只有平台管理员和设备管理者可以解除。
 class MockSafetyRepository implements SafetyRepository {
   MockSafetyRepository({required this.world});
 
@@ -29,16 +29,14 @@ class MockSafetyRepository implements SafetyRepository {
 
   /// 当前用户能否解除全局急停。
   bool get canRelease =>
-      !state.policies.releaseNeedsManager ||
-      world.me.role == MemberRole.admin ||
-      world.me.role == MemberRole.owner;
+      world.me.role == MemberRole.admin || world.me.role == MemberRole.owner;
 
   @override
   Stream<SafetyState> watchSafety() => _state.watch();
 
   @override
-  Future<void> setGlobalEstop({required bool active}) async {
-    if (active == state.globalEstop) return;
+  Future<EstopResult> setGlobalEstop({required bool active}) async {
+    if (active == state.globalEstop) return const EstopResult();
     if (!active && !canRelease) {
       throw const LeaseException('forbidden', '解除全局急停需要管理者确认');
     }
@@ -62,6 +60,7 @@ class MockSafetyRepository implements SafetyRepository {
       active ? '触发全局急停（${online.length} 台设备）' : '解除全局急停',
       kind: AuditKind.control,
     );
+    return EstopResult(confirmed: online);
   }
 
   @override

@@ -45,10 +45,13 @@ GoRouter buildRouter({
   );
 
   String? guard(GoRouterState state) {
-    // 深链 `uniconsole://invite/<token>`：host 是第一段路径。
+    // 深链 `uniconsole://invite/<token>`、`uniconsole://replay/<id>?t=<秒>`：
+    // host 是第一段路径。
     if (state.uri.scheme == 'uniconsole' && state.uri.host.isNotEmpty) {
       return Uri(
-        path: '/${state.uri.host}${state.uri.path}',
+        path: state.uri.host == 'replay'
+            ? '${Routes.recordings}${state.uri.path}'
+            : '/${state.uri.host}${state.uri.path}',
         queryParameters: state.uri.queryParameters.isEmpty
             ? null
             : state.uri.queryParameters,

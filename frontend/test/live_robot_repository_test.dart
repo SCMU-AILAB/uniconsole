@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:uniconsole/data/api/api_client.dart';
 import 'package:uniconsole/data/api/live_robot_repository.dart';
+import 'package:uniconsole/data/api/live_safety_repository.dart';
 import 'package:uniconsole/data/models/models.dart';
 import 'package:uniconsole/data/repositories/repositories.dart';
 import 'package:uniconsole/features/control/control_page.dart';
@@ -176,4 +177,125 @@ void main() {
       }
     },
   );
+
+  /// 起一个可编程的假服务端；[onMessage] 返回要回给客户端的消息。
+  Future<(LiveRobotRepository, List<String>, Future<void> Function())> connect({
+    required List<Object> Function(Map<String, dynamic> msg) onMessage,
+    Map<String, Object?> Function(HttpRequest req)? rest,
+    Future<void> Function()? onAccessChanged,
+    int? closeCode,
+  }) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final requests = <String>[];
+    server.listen((req) async {
+      if (!req.uri.path.endsWith('/ws')) {
+        requests.add('${req.method} ${req.uri.path}');
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode(rest?.call(req) ?? {}));
+        await req.response.close();
+        return;
+      }
+      final ws = await WebSocketTransformer.upgrade(req);
+      ws.listen((raw) {
+        for (final m in onMessage(jsonDecode(raw as String))) {
+          ws.add(jsonEncode(m));
+        }
+      });
+      if (closeCode != null) await ws.close(closeCode);
+    });
+    final api = ApiClient(
+      base: Uri.parse('http://127.0.0.1:${server.port}/api/v1'),
+      token: 't',
+    );
+    final repo = LiveRobotRepository(api, onAccessChanged: onAccessChanged);
+    if (closeCode == null) {
+      await repo.watchConnection().firstWhere((c) => c);
+    }
+    return (
+      repo,
+      requests,
+      () async {
+        repo.dispose();
+        api.close();
+        await server.close(force: true);
+      },
+    );
+  }
+
+  test('急停优先走实时连接，返回哪些设备没有确认', () async {
+    final (repo, requests, done) = await connect(
+      onMessage: (m) => m['type'] == 'estop'
+          ? [
+              {
+                'type': 'estop_result',
+                'device_id': null,
+                'confirmed': ['a'],
+                'unconfirmed': ['b'],
+              },
+            ]
+          : [],
+    );
+    final r = await LiveSafetyRepository(repo).setGlobalEstop(active: true);
+    expect(r.confirmed, ['a']);
+    expect(r.unconfirmed, ['b']);
+    expect(requests, isEmpty);
+    await done();
+  });
+
+  test('实时连接没有回应时，半秒后改走 REST', () async {
+    final (repo, requests, done) = await connect(
+      onMessage: (_) => [],
+      rest: (_) => {'estop': true, 'delivered': true, 'confirmed': true},
+    );
+    final r = await repo.setEstop('a', active: true);
+    expect(r.confirmed, ['a']);
+    expect(requests, contains('POST /api/v1/devices/a/estop'));
+    await done();
+  });
+
+  test('移动被拒绝只清空该设备的输入，不断开连接', () async {
+    final (repo, _, done) = await connect(
+      onMessage: (m) => m['type'] == 'move'
+          ? [
+              {
+                'type': 'error',
+                'code': 'forbidden',
+                'message': '没有控制权',
+                'request': 'move',
+                'device_id': 'a',
+              },
+            ]
+          : [],
+    );
+    final rejected = repo.watchMoveRejected().first;
+    repo.move('a', 0.1, 0, 0);
+    expect(await rejected.timeout(const Duration(seconds: 2)), 'a');
+    expect(repo.connected, isTrue);
+    await done();
+  });
+
+  test('关闭码 4001 触发重新校验账号', () async {
+    final checked = Completer<void>();
+    final (_, _, done) = await connect(
+      onMessage: (_) => [],
+      closeCode: 4001,
+      onAccessChanged: () async {
+        if (!checked.isCompleted) checked.complete();
+      },
+    );
+    await checked.future.timeout(const Duration(seconds: 3));
+    await done();
+  });
+
+  test('服务端出现新的枚举值时不报错', () {
+    final d = deviceFromJson({
+      'id': 'x',
+      'name': 'X',
+      'code': 'X',
+      'model': 'M',
+      'kind': 'drone',
+      'status': 'sleeping',
+    });
+    expect((d.kind, d.status), (DeviceKind.other, DeviceStatus.online));
+  });
 }

@@ -10,6 +10,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import 'fleet_page.dart';
 
 /// 按预设发起联调（侧边栏「联调预设」与空状态页共用）：成功后进入会话页，
@@ -18,19 +19,25 @@ Future<void> startFleetPreset(
   BuildContext context,
   WidgetRef ref,
   String presetId,
+) => _startFleet(
+  context,
+  () => ref.read(fleetRepositoryProvider).start(presetId: presetId),
+);
+
+Future<void> _startFleet(
+  BuildContext context,
+  Future<String> Function() start,
 ) async {
   try {
-    final id = await ref
-        .read(fleetRepositoryProvider)
-        .start(presetId: presetId);
+    final id = await start();
     if (context.mounted) context.go(Routes.fleet(id));
-  } on FleetException catch (e) {
+  } on Object catch (e) {
     if (!context.mounted) return;
     await showAppDialog<void>(
       context: context,
       builder: (context) => AppAlert<void>(
         title: '无法发起联调',
-        message: '${e.message}。处理后再试，或先在会话中去掉这些设备。',
+        message: '${errorText(e)}。处理后再试，或去掉有问题的设备。',
         actions: const [AlertAction(label: '好', value: null)],
       ),
     );
@@ -594,6 +601,9 @@ class _SyncCommandsCardState extends ConsumerState<SyncCommandsCard> {
   Widget build(BuildContext context) {
     final c = context.colors;
     final n = widget.session.deviceIds.length;
+    final formation = ref
+        .watch(fleetRepositoryProvider)
+        .supportsFormationMotion;
     VoidCallback? onPressed(SyncCommand cmd) {
       if (!widget.canOperate || n == 0 || _sending != null) return null;
       if (widget.estop && !cmd.allowedInEstop) return null;
@@ -611,17 +621,18 @@ class _SyncCommandsCardState extends ConsumerState<SyncCommandsCard> {
         runSpacing: AppSpacing.x2,
         children: [
           for (final cmd in SyncCommand.values)
-            cmd == SyncCommand.stand
-                ? PrimaryButton(
-                    label: cmd.label,
-                    size: ButtonSize.regular,
-                    onPressed: onPressed(cmd),
-                  )
-                : SecondaryButton(
-                    label: cmd.label,
-                    size: ButtonSize.regular,
-                    onPressed: onPressed(cmd),
-                  ),
+            if (formation || !cmd.needsFormation)
+              cmd == SyncCommand.stand
+                  ? PrimaryButton(
+                      label: cmd.label,
+                      size: ButtonSize.regular,
+                      onPressed: onPressed(cmd),
+                    )
+                  : SecondaryButton(
+                      label: cmd.label,
+                      size: ButtonSize.regular,
+                      onPressed: onPressed(cmd),
+                    ),
         ],
       ),
     );
@@ -645,7 +656,11 @@ class _ChoreographyCardState extends ConsumerState<ChoreographyCard>
     vsync: this,
     duration: widget.session.timelineLength,
     // 设计稿播放头停在 00:05.2。
-    value: 5.2 / widget.session.timelineLength.inMilliseconds * 1000,
+    value:
+        widget.session.timelineLength == Duration.zero ||
+            !ref.read(demoProvider)
+        ? 0
+        : 5200 / widget.session.timelineLength.inMilliseconds,
   );
 
   @override
@@ -704,6 +719,7 @@ class _ChoreographyCardState extends ConsumerState<ChoreographyCard>
         ),
     ];
 
+    final empty = tracks.isEmpty || total == 0;
     return AppCard(
       title: '动作编排时间轴',
       trailing: AnimatedBuilder(
@@ -717,7 +733,7 @@ class _ChoreographyCardState extends ConsumerState<ChoreographyCard>
               style: IconButtonStyle.circle,
               size: 30,
               iconSize: 12,
-              onPressed: tracks.isEmpty ? null : _toggle,
+              onPressed: empty ? null : _toggle,
             ),
             const SizedBox(width: AppSpacing.x2),
             Text(
@@ -730,16 +746,19 @@ class _ChoreographyCardState extends ConsumerState<ChoreographyCard>
           ],
         ),
       ),
-      child: tracks.isEmpty
+      child: empty
           ? Text(
-              '勾选参与设备后生成动作编排',
+              tracks.isEmpty ? '勾选参与设备后生成动作编排' : '这个会话没有编排动作',
               style: t.subhead.copyWith(color: c.secondaryLabel),
             )
           : AnimatedBuilder(
               animation: _play,
               builder: (context, _) => TimelineTrack(
                 tracks: tracks,
-                ticks: const ['0s', '4s', '8s', '12s'],
+                ticks: [
+                  for (var i = 0; i < 4; i++)
+                    '${(total / 4000 * i).toStringAsFixed(total % 4000 == 0 ? 0 : 1)}s',
+                ],
                 position: _play.value,
                 positionLabel: _stamp(s.timelineLength * _play.value),
                 onSeek: (v) {
@@ -936,7 +955,9 @@ class NoSessionPage extends ConsumerStatefulWidget {
 }
 
 class _NoSessionPageState extends ConsumerState<NoSessionPage> {
+  /// 正在发起的预设 id；'' 表示按所选设备发起。
   String? _starting;
+  final _picked = <String>{};
 
   @override
   Widget build(BuildContext context) {
@@ -947,13 +968,71 @@ class _NoSessionPageState extends ConsumerState<NoSessionPage> {
       for (final d in ref.watch(devicesProvider).value ?? const <Device>[])
         d.id: d.name,
     };
+    final online = [
+      for (final d in ref.watch(devicesProvider).value ?? const <Device>[])
+        if (d.status.isOnline) d,
+    ];
+    final picked = [
+      for (final d in online)
+        if (_picked.contains(d.id)) d.id,
+    ];
     return AppPage(
       title: '多机联调',
       children: [
         const EmptyState(
           icon: AppIcons.fleet,
           title: '没有进行中的联调会话',
-          message: '从预设发起：会话会一次性获取所有设备的控制权，任一设备不可用则不会发起。',
+          message: '选择设备或从预设发起：会话会一次性获取所有设备的控制权，任一设备不可用则不会发起。',
+        ),
+        AppCard(
+          title: '选择设备发起',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Wrap(
+                spacing: AppSpacing.x4,
+                runSpacing: AppSpacing.x2,
+                children: [
+                  for (final d in online)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        AppCheckbox(
+                          value: _picked.contains(d.id),
+                          semanticLabel: '选择 ${d.name}',
+                          onChanged: (_) => setState(
+                            () => _picked.contains(d.id)
+                                ? _picked.remove(d.id)
+                                : _picked.add(d.id),
+                          ),
+                        ),
+                        const SizedBox(width: AppSpacing.x2),
+                        Text(d.name, style: t.body.copyWith(color: c.label)),
+                      ],
+                    ),
+                ],
+              ),
+              const SizedBox(height: AppSpacing.x3),
+              Align(
+                alignment: Alignment.centerRight,
+                child: PrimaryButton(
+                  label: _starting == '' ? '发起中…' : '发起联调（${picked.length} 台）',
+                  onPressed: picked.isEmpty || _starting != null
+                      ? null
+                      : () async {
+                          setState(() => _starting = '');
+                          await _startFleet(
+                            context,
+                            () => ref
+                                .read(fleetRepositoryProvider)
+                                .start(deviceIds: picked),
+                          );
+                          if (mounted) setState(() => _starting = null);
+                        },
+                ),
+              ),
+            ],
+          ),
         ),
         AppCard(
           title: '联调预设',

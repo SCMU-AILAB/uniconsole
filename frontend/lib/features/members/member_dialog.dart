@@ -212,11 +212,7 @@ class _MemberDialogState extends ConsumerState<_MemberDialog> {
       // 邮箱注册的成员带上邮箱，方便管理员确认是谁（注册后默认观察者，在这里调整角色）。
       message: _invite
           ? null
-          : [
-              m!.handle,
-              ?m.email,
-              lastSeenText(m, now),
-            ].join(' · '),
+          : [m!.handle, ?m.email, lastSeenText(m, now)].join(' · '),
       maxWidth: mobile ? 340 : 440,
       primaryEnabled: _valid,
       content: Column(

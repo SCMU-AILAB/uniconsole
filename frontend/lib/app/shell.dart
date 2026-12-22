@@ -8,6 +8,8 @@ import '../core/theme/theme.dart';
 import '../core/widgets/widgets.dart';
 import '../data/providers.dart';
 import '../features/alerts/alert_push.dart';
+import '../features/common/estop.dart';
+import '../features/common/notice.dart';
 import '../features/fleet/fleet_widgets.dart';
 import 'command_palette.dart';
 import 'destinations.dart';
@@ -77,8 +79,7 @@ class ShellScaffold extends ConsumerWidget {
     }
 
     // ⌘⇧E 全局急停（Settings.dc.html 快捷键）：只触发，解除需要到安全策略页确认。
-    void globalEstop() =>
-        ref.read(safetyRepositoryProvider).setGlobalEstop(active: true);
+    void globalEstop() => ref.read(estopActionsProvider).triggerGlobal();
 
     int? positive(int n) => n > 0 ? n : null;
 
@@ -118,7 +119,13 @@ class ShellScaffold extends ConsumerWidget {
               SidebarItem(
                 id: 'group:${g.id}',
                 label: g.name,
-                dotColor: status.of(StatusTone.values.byName(g.tone)).dot,
+                dotColor: status
+                    .of(
+                      // 服务端还有 neutral，未知的也按灰色显示。
+                      StatusTone.values.asNameMap()[g.tone] ??
+                          StatusTone.offline,
+                    )
+                    .dot,
                 count: summary.groupCounts[g.id],
               ),
           ],
@@ -171,24 +178,26 @@ class ShellScaffold extends ConsumerWidget {
       child: Focus(
         autofocus: true,
         child: AlertPushOverlay(
-          child: AppShell(
-            sidebarSections: sections,
-            selectedSidebarId: sidebarIdFor(location),
-            onSidebarSelect: go,
-            tabs: tabs,
-            selectedTabId: tabIdFor(location),
-            onTabSelect: go,
-            user: me == null
-                ? null
-                : SidebarUser(
-                    name: me.name,
-                    role: me.role.label,
-                    color: context.colors.avatarPalette.first,
-                  ),
-            onUserSettings: () => go('settings'),
-            immersive: tabIdFor(location) == 'control',
-            sidebarIconSize: prefs.sidebarIconSize.icon,
-            child: child,
+          child: NoticeOverlay(
+            child: AppShell(
+              sidebarSections: sections,
+              selectedSidebarId: sidebarIdFor(location),
+              onSidebarSelect: go,
+              tabs: tabs,
+              selectedTabId: tabIdFor(location),
+              onTabSelect: go,
+              user: me == null
+                  ? null
+                  : SidebarUser(
+                      name: me.name,
+                      role: me.role.label,
+                      color: context.colors.avatarPalette.first,
+                    ),
+              onUserSettings: () => go('settings'),
+              immersive: tabIdFor(location) == 'control',
+              sidebarIconSize: prefs.sidebarIconSize.icon,
+              child: child,
+            ),
           ),
         ),
       ),

@@ -88,6 +88,13 @@ class _InvitePageState extends ConsumerState<InvitePage> {
           _error = e.message;
         });
       }
+    } on Object {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = '提交失败，请稍后重试';
+        });
+      }
     }
   }
 

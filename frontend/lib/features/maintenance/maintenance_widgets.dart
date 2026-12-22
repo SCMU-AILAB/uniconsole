@@ -5,6 +5,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 
 /// 电池满充容量低于该值建议更换。
 const batteryThreshold = 80.0;
@@ -12,7 +13,7 @@ const batteryThreshold = 80.0;
 /// 已低于阈值，或按近 6 个月的趋势 8 周内会低于阈值。
 bool needsReplacement(BatteryHealth b) {
   final w = b.weeksUntil(batteryThreshold);
-  return b.health < batteryThreshold || (w != null && w <= 8);
+  return (b.health ?? 100) < batteryThreshold || (w != null && w <= 8);
 }
 
 /// 终端会话：设备 + 类型（ssh / journalctl）+ 输出。
@@ -74,7 +75,7 @@ class MaintenanceUiState {
 class MaintenanceUi extends Notifier<MaintenanceUiState> {
   @override
   MaintenanceUiState build() {
-    if (ref.watch(liveRobotProvider) != null) return const MaintenanceUiState();
+    if (!ref.watch(demoProvider)) return const MaintenanceUiState();
     // 两个初始会话的开场输出（设计稿终端里的内容）。
     Future.microtask(() async {
       await _run(0, 'systemctl status uniconsole-agent');
@@ -163,7 +164,10 @@ Future<void> showWindowDialog(BuildContext context, WidgetRef ref) async {
     builder: (context) => _WindowDialog(initial: current),
   );
   if (next == null) return;
-  await ref.read(maintenanceRepositoryProvider).setWindow(next);
+  final ok = await ref.guard(
+    () => ref.read(maintenanceRepositoryProvider).setWindow(next),
+  );
+  if (!ok) return;
   ref
       .read(maintenanceUiProvider.notifier)
       .notify(BannerKind.success, '维护窗口已改为每天 ${next.label}');
@@ -276,6 +280,7 @@ class FirmwareCard extends ConsumerWidget {
     final repo = ref.read(maintenanceRepositoryProvider);
 
     bool locked(FirmwareStatus f) =>
+        !repo.remoteOps ||
         f.state == FirmwareState.latest ||
         f.state == FirmwareState.upgrading ||
         f.state == FirmwareState.queued;
@@ -285,9 +290,12 @@ class FirmwareCard extends ConsumerWidget {
     ];
 
     (String, Color) status(FirmwareStatus f) => switch (f.state) {
-      FirmwareState.available => ('可升级', s.busy.fg),
+      FirmwareState.available => (repo.remoteOps ? '可升级' : '有新版本', s.busy.fg),
       FirmwareState.waitingTask => ('任务中 · 将在任务结束后升级', c.secondaryLabel),
-      FirmwareState.waitingOnline => ('离线 · 上线后自动升级', c.secondaryLabel),
+      FirmwareState.waitingOnline => (
+        repo.remoteOps ? '离线 · 上线后自动升级' : '离线 · 有新版本',
+        c.secondaryLabel,
+      ),
       FirmwareState.scheduled => (
         '已排入维护窗口 · ${window?.startLabel ?? ''} 开始',
         s.busy.fg,
@@ -301,7 +309,9 @@ class FirmwareCard extends ConsumerWidget {
         '上次升级失败${f.error == null ? '' : ' · ${f.error}'}',
         s.critical.fg,
       ),
-      FirmwareState.latest => ('已是最新', s.online.fg),
+      // 没有登记过目标版本时，不能说「已是最新」。
+      FirmwareState.latest =>
+        f.target == '—' ? ('未登记目标版本', c.secondaryLabel) : ('已是最新', s.online.fg),
     };
 
     Future<void> upgrade() async {
@@ -316,13 +326,13 @@ class FirmwareCard extends ConsumerWidget {
         confirmLabel: '开始升级',
       );
       if (!ok) return;
-      await repo.upgrade(selected);
+      if (!await ref.guard(() => repo.upgrade(selected))) return;
       uiNotifier.clearPicked();
       uiNotifier.notify(BannerKind.success, '已开始灰度升级：${names.join('、')}');
     }
 
     Future<void> schedule() async {
-      await repo.schedule(selected);
+      if (!await ref.guard(() => repo.schedule(selected))) return;
       uiNotifier.clearPicked();
       uiNotifier.notify(
         BannerKind.success,
@@ -368,7 +378,9 @@ class FirmwareCard extends ConsumerWidget {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
-                      'UniConsole Agent ${release.agentVersion}',
+                      release.agentVersion.isEmpty
+                          ? ''
+                          : 'UniConsole Agent ${release.agentVersion}',
                       style: t.subhead.copyWith(color: c.secondaryLabel),
                     ),
                     Pressable(
@@ -620,23 +632,26 @@ class FirmwareCard extends ConsumerWidget {
               alignment: WrapAlignment.spaceBetween,
               children: [
                 Text(
-                  '已选 ${selected.length} 台 · 灰度发布：先升级 1 台，自检通过后其余并行',
+                  repo.remoteOps
+                      ? '已选 ${selected.length} 台 · 灰度发布：先升级 1 台，自检通过后其余并行'
+                      : '远程升级、重启和终端需要机器人端支持，尚未接入',
                   style: t.bodyMedium.copyWith(color: c.label),
                 ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SecondaryButton(
-                      label: '加入维护窗口',
-                      onPressed: selected.isEmpty ? null : schedule,
-                    ),
-                    const SizedBox(width: AppSpacing.x2),
-                    PrimaryButton(
-                      label: '立即升级',
-                      onPressed: selected.isEmpty ? null : upgrade,
-                    ),
-                  ],
-                ),
+                if (repo.remoteOps)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SecondaryButton(
+                        label: '加入维护窗口',
+                        onPressed: selected.isEmpty ? null : schedule,
+                      ),
+                      const SizedBox(width: AppSpacing.x2),
+                      PrimaryButton(
+                        label: '立即升级',
+                        onPressed: selected.isEmpty ? null : upgrade,
+                      ),
+                    ],
+                  ),
               ],
             ),
           ),
@@ -675,7 +690,7 @@ class _RowActions extends ConsumerWidget {
         destructive: busy,
       );
       if (!ok) return;
-      await repo.reboot(id);
+      if (!await ref.guard(() => repo.reboot(id))) return;
       ui.notify(BannerKind.info, '$name 正在重启');
     }
 
@@ -694,24 +709,28 @@ class _RowActions extends ConsumerWidget {
             destructive: true,
           );
           if (!ok) return;
-          await repo.rollback(id);
+          if (!await ref.guard(() => repo.rollback(id))) return;
           ui.notify(BannerKind.info, '$name 已回滚，重启后生效');
         case _:
-          final file = await repo.exportDiagnostics([id]);
-          ui.notify(BannerKind.info, '正在打包 $name 的诊断信息：$file');
+          await ref.guard(() async {
+            final file = await repo.exportDiagnostics([id]);
+            ui.notify(BannerKind.info, await describeExport(file));
+          });
       }
     }
 
     return Row(
       mainAxisAlignment: MainAxisAlignment.end,
       children: [
-        SecondaryButton(label: '重启', onPressed: online ? reboot : null),
-        const SizedBox(width: AppSpacing.x1),
+        if (repo.remoteOps) ...[
+          SecondaryButton(label: '重启', onPressed: online ? reboot : null),
+          const SizedBox(width: AppSpacing.x1),
+        ],
         AppMenu<int>(
           options: [
             const MenuOption(0, '查看日志'),
-            if (online) const MenuOption(1, '打开终端'),
-            const MenuOption(2, '回滚到上一版本'),
+            if (online && repo.remoteOps) const MenuOption(1, '打开终端'),
+            if (repo.remoteOps) const MenuOption(2, '回滚到上一版本'),
             const MenuOption(3, '导出诊断包'),
           ],
           onSelected: more,
@@ -739,7 +758,9 @@ class BatteryCard extends ConsumerWidget {
     final t = context.type;
     final list = [
       ...ref.watch(batteryHealthProvider).value ?? const <BatteryHealth>[],
-    ]..sort((a, b) => b.health.compareTo(a.health));
+    ]..sort((a, b) => (b.health ?? 0).compareTo(a.health ?? 0));
+    // 目前只有循环次数，没有满充容量时不画空曲线。
+    final hasHealth = list.any((b) => b.health != null);
     String name(String id) => ref.watch(deviceProvider(id))?.name ?? id;
 
     // 健康的用中性色，接近阈值的用警告 / 严重色（与设计稿的四条线一致）。
@@ -747,13 +768,13 @@ class BatteryCard extends ConsumerWidget {
     var n = 0;
     Color line(BatteryHealth b) => needsReplacement(b)
         ? s.critical.dot
-        : b.health < 90
+        : (b.health ?? 100) < 90
         ? s.warning.dot
         : neutral[n++ % neutral.length];
     final colors = {for (final b in list) b.deviceId: line(b)};
     Color fg(BatteryHealth b) => needsReplacement(b)
         ? s.critical.fg
-        : b.health < 90
+        : (b.health ?? 100) < 90
         ? s.warning.fg
         : s.online.fg;
 
@@ -763,24 +784,30 @@ class BatteryCard extends ConsumerWidget {
       title: '电池健康',
       semanticLabel: '电池健康',
       trailing: Text(
-        '满充容量 · 近 6 个月',
+        hasHealth ? '满充容量 · 近 6 个月' : '循环次数',
         style: t.footnote.copyWith(color: c.secondaryLabel),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          LineChart(
-            semanticLabel: '各设备电池满充容量趋势，虚线为 80% 更换线',
-            height: 130,
-            background: false,
-            minY: 60,
-            maxY: 100,
-            threshold: batteryThreshold,
-            series: [
-              for (final b in list)
-                ChartSeries(values: b.monthly, color: colors[b.deviceId]),
-            ],
-          ),
+          if (list.isEmpty)
+            Text(
+              '还没有设备上报电池数据',
+              style: t.body.copyWith(color: c.secondaryLabel),
+            ),
+          if (hasHealth)
+            LineChart(
+              semanticLabel: '各设备电池满充容量趋势，虚线为 80% 更换线',
+              height: 130,
+              background: false,
+              minY: 60,
+              maxY: 100,
+              threshold: batteryThreshold,
+              series: [
+                for (final b in list)
+                  ChartSeries(values: b.monthly, color: colors[b.deviceId]),
+              ],
+            ),
           const SizedBox(height: AppSpacing.x2),
           for (final b in list)
             MergeSemantics(
@@ -807,23 +834,24 @@ class BatteryCard extends ConsumerWidget {
                       ),
                     ),
                     Text(
-                      '${b.cycles} 次循环',
+                      b.cycles == null ? '—' : '${b.cycles} 次循环',
                       style: t.subhead.copyWith(
                         color: c.secondaryLabel,
                         fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
-                    SizedBox(
-                      width: 44,
-                      child: Text(
-                        '${b.health.round()}%',
-                        textAlign: TextAlign.right,
-                        style: t.cardTitle.copyWith(
-                          color: fg(b),
-                          fontFeatures: const [FontFeature.tabularFigures()],
+                    if (b.health case final health?)
+                      SizedBox(
+                        width: 44,
+                        child: Text(
+                          '${health.round()}%',
+                          textAlign: TextAlign.right,
+                          style: t.cardTitle.copyWith(
+                            color: fg(b),
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
                         ),
                       ),
-                    ),
                   ],
                 ),
               ),
@@ -832,7 +860,7 @@ class BatteryCard extends ConsumerWidget {
             Padding(
               padding: const EdgeInsets.only(top: AppSpacing.x1),
               child: Text(
-                b.health < batteryThreshold
+                b.health! < batteryThreshold
                     ? '${name(b.deviceId)} 已低于 ${batteryThreshold.round()}%，建议尽快更换。'
                     : '${name(b.deviceId)} 预计 ${b.weeksUntil(batteryThreshold)!.round()} 周后低于 ${batteryThreshold.round()}%，建议安排更换。',
                 style: t.footnote.copyWith(color: s.warning.fg),

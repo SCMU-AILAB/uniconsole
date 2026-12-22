@@ -166,7 +166,7 @@ void main() {
         '全部在线',
       ]);
       await world.intercom.setTarget('hall');
-      expect(await world.intercom.broadcast('请让一下，谢谢'), 2);
+      expect((await world.intercom.broadcast('请让一下，谢谢')).played, 2);
       final events = await world.devices.watchEvents('robot-04').first;
       expect(events.first.text, 'Kanade 播报：「请让一下，谢谢」');
     });

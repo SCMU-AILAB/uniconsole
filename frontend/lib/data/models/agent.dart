@@ -253,6 +253,7 @@ class IntercomState {
     this.noiseReduction = true,
     this.latencyMs = 120,
     this.presets = const [],
+    this.audioSupported = true,
   });
 
   final String targetId;
@@ -265,6 +266,9 @@ class IntercomState {
 
   /// 播报预设（Agent.dc.html / MobileAgent 播报预设）。
   final List<String> presets;
+
+  /// 机器人端是否接入了实时音频（按住说话、监听）。
+  final bool audioSupported;
 
   bool get talking => talkingSince != null;
 
@@ -280,5 +284,22 @@ class IntercomState {
     noiseReduction: noiseReduction,
     latencyMs: latencyMs,
     presets: presets,
+    audioSupported: audioSupported,
   );
+}
+
+/// 一次播报的结果。
+@immutable
+class BroadcastResult {
+  const BroadcastResult({
+    required this.played,
+    required this.total,
+    this.reasons = const [],
+  });
+
+  final int played;
+  final int total;
+
+  /// 没有播放的原因（去重）。
+  final List<String> reasons;
 }

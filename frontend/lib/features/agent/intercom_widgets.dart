@@ -6,6 +6,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import '../alerts/alert_widgets.dart' show watchNowOf;
 import 'agent_widgets.dart';
 
@@ -16,6 +17,36 @@ IntercomTarget? currentTarget(WidgetRef ref) {
   final st = ref.watch(intercomStateProvider).value;
   final targets = ref.watch(intercomTargetsProvider).value ?? const [];
   return targets.where((t) => t.id == st?.targetId).firstOrNull;
+}
+
+/// 播报并把结果写进页面提示条：部分设备没有播放时说明原因。
+Future<void> broadcastTo(
+  WidgetRef ref,
+  IntercomTarget? target,
+  String text,
+) async {
+  final ui = ref.read(agentUiProvider.notifier);
+  await ref.guard(() async {
+    final r = await ref.read(intercomRepositoryProvider).broadcast(text);
+    final name = target?.label ?? '对象';
+    final why = r.reasons.isEmpty ? '' : '：${r.reasons.join('；')}';
+    if (r.played == 0) {
+      ui.notify(
+        BannerKind.warning,
+        why.isEmpty ? '$name 没有在线设备，未播报' : '$name 未播报$why',
+      );
+    } else if (why.isNotEmpty) {
+      ui.notify(
+        BannerKind.warning,
+        '已播报到 $name 的 ${r.played} / ${r.total} 台，其余失败$why',
+      );
+    } else {
+      ui.notify(
+        BannerKind.success,
+        '已播报「${text.trim()}」到 $name（${r.played} 台）',
+      );
+    }
+  });
 }
 
 /// 对讲对象是否有在线设备。
@@ -30,6 +61,7 @@ String talkHint(WidgetRef ref, {bool mobile = false}) {
   final st = ref.watch(intercomStateProvider).value;
   final t = currentTarget(ref);
   if (st == null || t == null) return '';
+  if (!st.audioSupported) return '实时对讲需要机器人端音频，尚未接入；可以使用文字播报';
   if (!targetReachable(ref, t)) return '${t.label} 离线，无法对讲';
   if (st.talking) {
     final d = watchNowOf(ref).difference(st.talkingSince!);
@@ -102,7 +134,9 @@ class _TalkButtonState extends ConsumerState<TalkButton> {
     final t = context.type;
     final s = context.status;
     final talking = ref.watch(intercomStateProvider).value?.talking ?? false;
-    final enabled = targetReachable(ref, currentTarget(ref));
+    final enabled =
+        (ref.watch(intercomStateProvider).value?.audioSupported ?? false) &&
+        targetReachable(ref, currentTarget(ref));
     final size = widget.size;
     final big = size > 150;
     final ring = big ? 14.0 : 10.0;
@@ -235,8 +269,13 @@ class IntercomCard extends ConsumerWidget {
               AppSwitch(
                 value: st?.listening ?? false,
                 semanticLabel: '监听机器人麦克风',
-                onChanged: (v) =>
-                    ref.read(intercomRepositoryProvider).setListening(v),
+                onChanged: st?.audioSupported ?? false
+                    ? (v) => ref.guard(
+                        () => ref
+                            .read(intercomRepositoryProvider)
+                            .setListening(v),
+                      )
+                    : null,
               ),
             ],
           ),
@@ -265,13 +304,7 @@ class _TtsCardState extends ConsumerState<TtsCard> {
 
   Future<void> _send() async {
     final target = currentTarget(ref);
-    final n = await ref.read(intercomRepositoryProvider).broadcast(_text.text);
-    final ui = ref.read(agentUiProvider.notifier);
-    if (n == 0) {
-      ui.notify(BannerKind.warning, '${target?.label ?? '对象'} 没有在线设备，未播报');
-    } else {
-      ui.notify(BannerKind.success, '已播报到 ${target?.label}（$n 台）');
-    }
+    await broadcastTo(ref, target, _text.text);
   }
 
   @override

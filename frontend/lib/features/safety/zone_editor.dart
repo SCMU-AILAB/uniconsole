@@ -5,6 +5,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import 'safety_page.dart';
 
 /// 围栏类型的主色（边框、色块）。
@@ -55,8 +56,7 @@ class ZoneEditor extends ConsumerWidget {
     Zone current(Zone z) => ui.draft?.id == z.id ? ui.draft! : z;
 
     Future<void> add(ZoneType type) async {
-      final id = await repo.addZone(type);
-      uiNotifier.select(id);
+      await ref.guard(() async => uiNotifier.select(await repo.addZone(type)));
     }
 
     Widget tool(String label, ZoneType type) {
@@ -171,7 +171,7 @@ class ZoneEditor extends ConsumerWidget {
                     mapSize: size,
                     onDrag: uiNotifier.drag,
                     onEnd: (z) async {
-                      await repo.updateZone(z);
+                      await ref.guard(() => repo.updateZone(z));
                       uiNotifier.endDrag();
                     },
                   ),

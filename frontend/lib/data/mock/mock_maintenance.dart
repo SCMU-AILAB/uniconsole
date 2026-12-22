@@ -139,6 +139,9 @@ class MockMaintenanceRepository implements MaintenanceRepository {
   void dispose() => _timer?.cancel();
 
   @override
+  bool get remoteOps => true;
+
+  @override
   Stream<List<FirmwareStatus>> watchFirmware() {
     _ensureTicker();
     return _firmware.watch();
@@ -252,13 +255,15 @@ class MockMaintenanceRepository implements MaintenanceRepository {
   }
 
   @override
-  Future<String> exportDiagnostics(List<String> deviceIds) async {
+  Future<ExportedFile> exportDiagnostics(List<String> deviceIds) async {
     final n = DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');
     final who = deviceIds.length == 1
         ? deviceIds.first
         : '${deviceIds.length}-devices';
-    return 'diag_${who}_${n.year}${two(n.month)}${two(n.day)}_${two(n.hour)}${two(n.minute)}.tar.gz';
+    return ExportedFile(
+      'diag_${who}_${n.year}${two(n.month)}${two(n.day)}_${two(n.hour)}${two(n.minute)}.tar.gz',
+    );
   }
 
   @override

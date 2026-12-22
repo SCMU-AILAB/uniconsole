@@ -60,20 +60,12 @@ class DeviceDetailPage extends ConsumerWidget {
       largeTitle: false,
       backLabel: '设备',
       gap: AppSpacing.x5,
-      mobileActions: [
-        AppIconButton(
-          icon: AppIcons.more,
-          label: '更多',
-          size: AppSizes.minTouchTarget,
-          onPressed: () {},
-        ),
-      ],
       children: [
         VideoPanel(
           placeholder: !online
               ? '[设备离线]'
               : live
-              ? '相机尚未接入'
+              ? '打开操控页查看实时画面'
               : '[实时画面]',
           showCrosshair: false,
           hideBottomRightWhenNarrow: false,
@@ -198,7 +190,11 @@ class DeviceDetailPage extends ConsumerWidget {
         status == null ? '—' : '${status.liveCameras} 路在线',
         StatusTone.online,
       ),
-      ('激光雷达', '10 Hz', StatusTone.online),
+      (
+        '激光雷达',
+        status == null || status.lidar.isEmpty ? '—' : status.lidar,
+        StatusTone.online,
+      ),
       (
         'IMU 姿态',
         pitch == null
@@ -265,7 +261,7 @@ class _MobilePeople extends ConsumerWidget {
         ),
         if (mine)
           Pressable(
-            onTap: () {},
+            onTap: () => context.go(Routes.leases),
             semanticLabel: '转移控制权',
             focusRadius: 0,
             builder: (context, st) => Container(

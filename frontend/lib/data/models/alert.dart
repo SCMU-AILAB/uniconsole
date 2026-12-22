@@ -190,13 +190,14 @@ class OnCallRoster {
   const OnCallRoster({
     required this.weeks,
     required this.escalateAfter,
-    required this.escalateToId,
+    this.escalateToId,
   });
 
   /// 按周轮值，第一项是本周。
   final List<String> weeks;
   final Duration escalateAfter;
-  final String escalateToId;
+  final String? escalateToId;
 
-  String get currentId => weeks.first;
+  /// 还没有排班时为 null。
+  String? get currentId => weeks.firstOrNull;
 }

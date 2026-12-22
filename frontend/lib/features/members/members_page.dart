@@ -395,10 +395,11 @@ class AuditLogCard extends ConsumerWidget {
     final entries = ref.watch(auditProvider).value ?? const <AuditEntry>[];
 
     Future<void> export() async {
-      final name = await ref.read(memberRepositoryProvider).exportAudit();
-      ref
-          .read(membersUiProvider.notifier)
-          .notify(BannerKind.info, '已导出 ${entries.length} 条审计日志：$name');
+      final ui = ref.read(membersUiProvider.notifier);
+      await runMemberAction(ref, (repo) async {
+        final name = await repo.exportAudit();
+        ui.notify(BannerKind.info, '已导出 ${entries.length} 条审计日志：$name');
+      });
     }
 
     return AppCard(

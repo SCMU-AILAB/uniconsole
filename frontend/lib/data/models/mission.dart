@@ -15,10 +15,19 @@ enum MissionState {
 /// 到达点位后执行的动作（Missions.dc.html「到达后动作」）。
 @immutable
 class WaypointAction {
-  const WaypointAction(this.name, this.detail);
+  const WaypointAction(
+    this.name,
+    this.detail, {
+    this.skill,
+    this.params = const {},
+  });
 
   final String name;
   final String detail;
+
+  /// 到达后调用的机器人技能；为 null 的动作只作记录，不会执行。
+  final String? skill;
+  final Map<String, dynamic> params;
 }
 
 /// HANDOFF.md §6 Waypoint。位置为地图百分比坐标。
@@ -63,6 +72,8 @@ class Waypoint {
 /// 任务执行者：单台设备（可带替补）或联调预设。
 @immutable
 class MissionAssignee {
+  const MissionAssignee({this.deviceId, this.backupDeviceId, this.presetId});
+
   const MissionAssignee.device(String this.deviceId, {this.backupDeviceId})
     : presetId = null;
 
@@ -110,6 +121,8 @@ class Mission {
 
   Mission copyWith({
     String? name,
+    MissionAssignee? assignee,
+    String? schedule,
     MissionState? state,
     List<Waypoint>? waypoints,
     int? completed,
@@ -117,8 +130,8 @@ class Mission {
     id: id,
     name: name ?? this.name,
     mapId: mapId,
-    assignee: assignee,
-    schedule: schedule,
+    assignee: assignee ?? this.assignee,
+    schedule: schedule ?? this.schedule,
     state: state ?? this.state,
     waypoints: waypoints ?? this.waypoints,
     completed: completed ?? this.completed,

@@ -31,6 +31,9 @@ class CameraSession extends ChangeNotifier {
   CameraPhase phase = CameraPhase.connecting;
   String message = '正在连接相机…';
   bool ready = false;
+
+  /// 画面超过 2 秒没有更新，不能凭它操控。
+  bool stalled = false;
   bool _started = false, _stopped = false, _disposed = false;
   bool _offered = false, _answered = false;
   final _localIce = <Map<String, dynamic>>[];
@@ -100,6 +103,11 @@ class CameraSession extends ChangeNotifier {
       _notify();
     };
     peer.onFailure = fail;
+    peer.onStall = (value) {
+      if (_stopped || stalled == value) return;
+      stalled = value;
+      _notify();
+    };
     _timeout = Timer(connectTimeout, () => fail('视频连接超时，请重试'));
     _enqueue(() async {
       if (!signaling.connected) throw StateError('实时连接已断开');

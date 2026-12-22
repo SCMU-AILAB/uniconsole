@@ -82,21 +82,27 @@ class FirmwareRelease {
 class BatteryHealth {
   const BatteryHealth({
     required this.deviceId,
-    required this.cycles,
+    this.cycles,
     required this.monthly,
   });
 
   final String deviceId;
-  final int cycles;
+
+  /// 循环次数；机器人没有上报时为 null。
+  final int? cycles;
 
   /// 近 6 个月的满充容量（%），最后一项为当前。
   final List<double> monthly;
 
-  double get health => monthly.last;
+  /// 满充容量没有上报时为 null。
+  double? get health => monthly.lastOrNull;
 
   /// 按近 6 个月的平均下降速度，预计多少周后低于 [threshold]；不会低于时为 null。
   double? weeksUntil(double threshold) {
-    if (health <= threshold || monthly.length < 2) return null;
+    final health = this.health;
+    if (health == null || health <= threshold || monthly.length < 2) {
+      return null;
+    }
     final perMonth = (monthly.first - monthly.last) / (monthly.length - 1);
     if (perMonth <= 0) return null;
     return (health - threshold) / perMonth * 52 / 12;

@@ -6,6 +6,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 
 /// 设置类别（Settings.dc.html CATS）；路由 `/settings/:id`。
 enum SettingsCategory {
@@ -27,7 +28,7 @@ enum SettingsCategory {
 
 /// 修改偏好（按账户同步）。
 void updatePrefs(WidgetRef ref, Preferences Function(Preferences) change) =>
-    ref.read(preferencesRepositoryProvider).update(change);
+    ref.guard(() => ref.read(preferencesRepositoryProvider).update(change));
 
 /// 分节标题（13 semibold，左右 4）。
 class SettingsSection extends StatelessWidget {

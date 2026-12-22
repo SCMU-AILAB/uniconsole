@@ -5,6 +5,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import 'mission_state.dart';
 
 String _two(int v) => v.toString().padLeft(2, '0');
@@ -40,11 +41,13 @@ class _MissionMapState extends ConsumerState<MissionMap> {
 
   MissionsUi get _ui => ref.read(missionsUiProvider.notifier);
 
-  Future<void> _setWaypoints(Mission m, List<Waypoint> wps) =>
-      ref.read(missionRepositoryProvider).setWaypoints(m.id, wps);
+  Future<void> _setWaypoints(Mission m, List<Waypoint> wps) => ref.guard(
+    () => ref.read(missionRepositoryProvider).setWaypoints(m.id, wps),
+  );
 
   Future<void> _tapMap(Offset p, Mission? m, MapTool tool) async {
     final ui = ref.read(missionsUiProvider);
+    final mapId = ref.read(activeMapIdProvider);
     switch (tool) {
       case MapTool.select:
         return;
@@ -64,16 +67,22 @@ class _MissionMapState extends ConsumerState<MissionMap> {
         await _setWaypoints(m, [...m.waypoints]..insert(at, wp));
         _ui.point(at);
       case MapTool.zone:
-        await ref
-            .read(safetyRepositoryProvider)
-            .addZone(
-              ZoneType.ban,
-              mapId: ui.mapId,
-              rect: Rect.fromCenter(center: p, width: 12, height: 12),
-            );
+        final ok = await ref.guard(
+          () => ref
+              .read(safetyRepositoryProvider)
+              .addZone(
+                ZoneType.ban,
+                mapId: mapId,
+                rect: Rect.fromCenter(center: p, width: 12, height: 12),
+              ),
+        );
+        if (!ok) return;
         _ui.notify(BannerKind.success, '已新建禁入区，路径规划会绕开它；在「安全策略」中可调整规则');
       case MapTool.dock:
-        await ref.read(missionRepositoryProvider).addCharger(ui.mapId, p);
+        final ok = await ref.guard(
+          () => ref.read(missionRepositoryProvider).addCharger(mapId, p),
+        );
+        if (!ok) return;
         _ui.notify(BannerKind.success, '已标注充电桩');
       case MapTool.ruler:
         _ui.ruler(ui.ruler.length == 1 ? [ui.ruler.first, p] : [p]);
@@ -88,7 +97,9 @@ class _MissionMapState extends ConsumerState<MissionMap> {
     final ui = ref.watch(missionsUiProvider);
     final map = ref.watch(selectedMapProvider);
     final m = ref.watch(selectedMissionProvider);
-    final zones = ref.watch(mapZonesProvider(ui.mapId)).value ?? const <Zone>[];
+    final zones =
+        ref.watch(mapZonesProvider(ref.watch(activeMapIdProvider))).value ??
+        const <Zone>[];
     final devices = {
       for (final d in ref.watch(devicesProvider).value ?? const <Device>[])
         d.id: d,

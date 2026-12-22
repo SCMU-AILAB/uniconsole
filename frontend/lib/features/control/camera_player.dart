@@ -157,6 +157,21 @@ class _CameraPlayerState extends State<CameraPlayer>
               renderer,
               objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
             ),
+          if (playing && session!.stalled)
+            Align(
+              alignment: Alignment.topCenter,
+              child: Padding(
+                padding: const EdgeInsets.all(AppSpacing.x4),
+                child: HudPanel(
+                  child: Text(
+                    '画面已停滞，请勿凭画面操控',
+                    style: context.type.subhead.copyWith(
+                      color: context.colors.hudText,
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (!playing)
             _CameraMessage(
               !_active

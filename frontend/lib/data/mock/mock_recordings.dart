@@ -16,6 +16,9 @@ class MockRecordingRepository implements RecordingRepository {
       _recordings.value.where((r) => r.id == id).firstOrNull;
 
   @override
+  List<ExportFormat> get exportFormats => ExportFormat.values;
+
+  @override
   Stream<List<Recording>> watchRecordings() => _recordings.watch();
 
   @override
@@ -55,6 +58,31 @@ class MockRecordingRepository implements RecordingRepository {
       trajectory: MockOpsData.trajectories[source] ?? const [],
       cloud: cloud,
     );
+  }
+
+  @override
+  Future<String> create({
+    required String name,
+    required List<String> deviceIds,
+    required DateTime start,
+    required DateTime end,
+  }) async {
+    final id = 'rec-${DateTime.now().microsecondsSinceEpoch}';
+    _recordings.value = [
+      Recording(
+        id: id,
+        name: name,
+        deviceIds: deviceIds,
+        start: start,
+        end: end,
+        sizeBytes: 0,
+        tags: const [RecordingTag.manual],
+        tracks: const [],
+        events: const [],
+      ),
+      ..._recordings.value,
+    ];
+    return id;
   }
 
   @override
@@ -100,13 +128,15 @@ class MockRecordingRepository implements RecordingRepository {
   }
 
   @override
-  Future<String> export(String recordingId, ExportFormat format) async {
+  Future<ExportedFile> export(String recordingId, ExportFormat format) async {
     final r = recording(recordingId);
     final d = r?.start ?? DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');
-    return '${r?.deviceIds.length == 1 ? r!.deviceIds.first : 'fleet'}_'
-        '${d.year}${two(d.month)}${two(d.day)}_${two(d.hour)}${two(d.minute)}'
-        '.${format.extension}';
+    return ExportedFile(
+      '${r?.deviceIds.length == 1 ? r!.deviceIds.first : 'fleet'}_'
+      '${d.year}${two(d.month)}${two(d.day)}_${two(d.hour)}${two(d.minute)}'
+      '.${format.extension}',
+    );
   }
 
   @override

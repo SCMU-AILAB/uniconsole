@@ -12,6 +12,8 @@ import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
 import '../../data/repositories/repositories.dart';
+import '../common/estop.dart';
+import '../common/notice.dart';
 import '../devices/device_widgets.dart';
 import 'control_input.dart';
 import 'camera_player.dart';
@@ -72,13 +74,16 @@ class ControlUiState {
     this.streamId,
     this.assistValues = const {},
     this.pendingAssist = const {},
-    this.recording = false,
+    this.recordingSince,
   });
 
   final Camera camera;
   final String? streamId;
   final Map<AssistRole, bool> assistValues;
-  final bool recording;
+
+  /// 开始录制的时间；停止时把这段时间存成一条录制。
+  final DateTime? recordingSince;
+  bool get recording => recordingSince != null;
   final Set<AssistRole> pendingAssist;
 
   String? selectedStream(Map<String, String> streams) =>
@@ -88,13 +93,16 @@ class ControlUiState {
     Camera? camera,
     String? streamId,
     Map<AssistRole, bool>? assistValues,
-    bool? recording,
+    DateTime? recordingSince,
+    bool stopRecording = false,
     Set<AssistRole>? pendingAssist,
   }) => ControlUiState(
     camera: camera ?? this.camera,
     streamId: streamId ?? this.streamId,
     assistValues: assistValues ?? this.assistValues,
-    recording: recording ?? this.recording,
+    recordingSince: stopRecording
+        ? null
+        : recordingSince ?? this.recordingSince,
     pendingAssist: pendingAssist ?? this.pendingAssist,
   );
 }
@@ -211,40 +219,81 @@ class ControlActions {
 
   ControlRepository get _repo => ref.read(controlRepositoryProvider);
 
-  Future<void> toggleEstop() async {
-    final active = ref.read(estopProvider(deviceId)).value ?? false;
-    if (!active) ref.read(controlInputProvider(deviceId).notifier).halt();
-    await _repo.setEstop(deviceId, active: !active);
+  /// 触发急停：先清空本地输入，再下发。只触发、不解除，可以重复按。
+  Future<void> triggerEstop() {
+    ref.read(controlInputProvider(deviceId).notifier).halt();
+    return ref.read(estopActionsProvider).trigger([deviceId]);
   }
 
-  Future<CommandResult> setMode(MotionMode mode) =>
-      _repo.send(deviceId, SetModeCommand(mode));
+  /// 急停按钮：已急停时变成「解除」，需要确认。
+  Future<void> pressEstop(BuildContext context) =>
+      ref.read(estopProvider(deviceId)).value == true
+      ? confirmReleaseEstop(context, ref, [deviceId])
+      : triggerEstop();
+
+  /// 普通指令：失败时弹出原因，不能悄悄没反应。
+  Future<CommandResult> _send(DeviceCommand command) async {
+    final notices = ref.read(appNoticesProvider.notifier);
+    final r = await _repo.send(deviceId, command);
+    if (!r.ok) notices.show(BannerKind.warning, r.error!.message);
+    return r;
+  }
+
+  Future<CommandResult> setMode(MotionMode mode) => _send(SetModeCommand(mode));
+
+  /// 录制 = 标记一段时间的遥测与指令，停止时保存到「录制回放」。
+  Future<void> toggleRecording(Device device) async {
+    final ui = ref.read(controlUiProvider(deviceId).notifier);
+    final since = ref.read(controlUiProvider(deviceId)).recordingSince;
+    if (since == null) {
+      ui.update((s) => s.copyWith(recordingSince: DateTime.now()));
+      return;
+    }
+    ui.update((s) => s.copyWith(stopRecording: true));
+    final repo = ref.read(recordingRepositoryProvider);
+    final notices = ref.read(appNoticesProvider.notifier);
+    final ok = await ref.read(actionRunnerProvider)(
+      () => repo.create(
+        name: '${device.name} 手动录制',
+        deviceIds: [deviceId],
+        start: since,
+        end: DateTime.now(),
+      ),
+    );
+    if (ok) notices.show(BannerKind.success, '已保存到「录制回放」（遥测与指令，不含视频）');
+  }
 
   Future<void> setSpeed(SpeedLevel level) async {
     ref.read(controlInputProvider(deviceId).notifier).setSpeed(level);
-    await _repo.send(deviceId, SetSpeedCommand(level));
+    await _send(SetSpeedCommand(level));
   }
 
-  Future<CommandResult> runSkill(String name) =>
-      _repo.send(deviceId, ActionCommand(name));
+  Future<CommandResult> runSkill(String name) => _send(ActionCommand(name));
 
-  Future<void> requestLease() =>
-      ref.read(leaseRepositoryProvider).acquire(deviceId);
+  Future<void> requestLease() => ref.read(actionRunnerProvider)(
+    () => ref.read(leaseRepositoryProvider).acquire(deviceId),
+  );
 
   Future<void> releaseLease() async {
     ref.read(controlInputProvider(deviceId).notifier).halt();
-    await ref.read(leaseRepositoryProvider).release(deviceId);
+    await ref.read(actionRunnerProvider)(
+      () => ref.read(leaseRepositoryProvider).release(deviceId),
+    );
   }
 
-  /// 键盘：W A S D / Q E 移动转向，空格急停，1–6 姿态，C 切换摄像头。
+  /// 键盘：W A S D / Q E 移动转向，1–6 姿态，C 切换摄像头。空格急停见 [SpaceEstop]。
+  /// 按住 Ctrl / ⌘ / Alt 时是全局快捷键（如 ⌘⇧E 全局急停），不当作移动键。
   KeyEventResult onKey(
     KeyEvent e, {
     required ControlGate gate,
     required Device device,
   }) {
-    if (e.logicalKey == LogicalKeyboardKey.space) {
-      if (e is KeyDownEvent) toggleEstop();
-      return KeyEventResult.handled;
+    final keyboard = HardwareKeyboard.instance;
+    if (e is! KeyUpEvent &&
+        (keyboard.isControlPressed ||
+            keyboard.isMetaPressed ||
+            keyboard.isAltPressed)) {
+      return KeyEventResult.ignored;
     }
     if (ControlInputState.movementKeys.contains(e.logicalKey)) {
       if (gate.canMove || e is KeyUpEvent) {
@@ -281,8 +330,17 @@ class ControlGate {
     required this.holds,
     required this.estop,
     required this.supportsMove,
+    this.connected = true,
+    this.stale = false,
   });
 
+  /// 与服务器的实时连接正常。
+  final bool connected;
+
+  /// 设备在线但遥测已经中断，画面上的数据是旧的。
+  final bool stale;
+
+  /// 设备在线且本机连接正常。
   final bool online;
   final bool holds;
   final bool estop;
@@ -299,6 +357,11 @@ ControlGate watchGate(WidgetRef ref, Device d) => ControlGate(
   holds: ref.watch(holdsLeaseProvider(d.id)),
   estop: ref.watch(estopProvider(d.id)).value ?? false,
   supportsMove: d.supportsMove,
+  // 首次加载时还不知道状态，不闪一下「已断开」；能否操控仍以 online 为准。
+  connected: ref.watch(controlConnectionProvider).value ?? true,
+  stale:
+      d.status.isOnline &&
+      (ref.watch(telemetryStaleProvider(d.id)).value ?? false),
 );
 
 String signed(double v, [int digits = 2]) {
@@ -358,13 +421,21 @@ class _ControlPageState extends ConsumerState<ControlPage> {
     // 手机按短边判断，横屏时仍走移动端横屏布局（LayoutSize.ofContext）。
     final mobile = LayoutSize.ofContext(context).isMobile;
 
-    return Focus(
-      focusNode: _focus,
-      autofocus: true,
-      onKeyEvent: (_, e) => actions.onKey(e, gate: gate, device: d),
-      child: mobile
-          ? MobileControlView(device: d, gate: gate, actions: actions)
-          : _DesktopControl(device: d, gate: gate, actions: actions),
+    return SpaceEstop(
+      onTrigger: actions.triggerEstop,
+      child: Focus(
+        focusNode: _focus,
+        autofocus: true,
+        onFocusChange: (focused) {
+          if (!focused) {
+            ref.read(controlInputProvider(d.id).notifier).releaseKeys();
+          }
+        },
+        onKeyEvent: (_, e) => actions.onKey(e, gate: gate, device: d),
+        child: mobile
+            ? MobileControlView(device: d, gate: gate, actions: actions)
+            : _DesktopControl(device: d, gate: gate, actions: actions),
+      ),
     );
   }
 }
@@ -394,11 +465,21 @@ class _DesktopControl extends ConsumerWidget {
       children: [
         Presence(
           child: !gate.online
+              ? Padding(
+                  padding: const EdgeInsets.only(bottom: AppSpacing.x4),
+                  child: AppBanner(
+                    kind: BannerKind.warning,
+                    message: gate.connected
+                        ? '设备离线 · 无法操控，恢复连接后自动刷新'
+                        : '与服务器的连接已断开，正在重连 · 设备会自动停下',
+                  ),
+                )
+              : gate.stale
               ? const Padding(
                   padding: EdgeInsets.only(bottom: AppSpacing.x4),
                   child: AppBanner(
                     kind: BannerKind.warning,
-                    message: '设备离线 · 无法操控，恢复连接后自动刷新',
+                    message: '超过 2 秒没有收到遥测 · 页面上的速度、姿态和电量不是最新的',
                   ),
                 )
               : !gate.holds
@@ -426,7 +507,7 @@ class _DesktopControl extends ConsumerWidget {
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: AppSpacing.x1),
           child: Text(
-            '支持键盘、手柄（Xbox / PS / Switch Pro）与触控 · 空格键 = 急停 · 松开所有输入 300 ms 后自动停止',
+            '支持键盘与触控 · 空格键 = 急停（只触发，解除需点按钮确认） · 松开所有输入即停止',
             style: context.type.footnote.copyWith(color: c.secondaryLabel),
           ),
         ),
@@ -453,11 +534,7 @@ class _DesktopControl extends ConsumerWidget {
         SecondaryButton(
           label: ui.recording ? '停止录制' : '录制',
           icon: ui.recording ? AppIcons.stop : null,
-          onPressed: gate.online
-              ? () => ref
-                    .read(controlUiProvider(d.id).notifier)
-                    .update((s) => s.copyWith(recording: !s.recording))
-              : null,
+          onPressed: gate.online ? () => actions.toggleRecording(d) : null,
         ),
         if (gate.holds)
           SecondaryButton(label: '释放控制权', onPressed: actions.releaseLease)
@@ -468,7 +545,7 @@ class _DesktopControl extends ConsumerWidget {
           ),
         EmergencyStopButton(
           engaged: gate.estop,
-          onPressed: gate.online ? actions.toggleEstop : null,
+          onPressed: () => actions.pressEstop(context),
         ),
       ],
       gap: AppSpacing.x4,
@@ -998,7 +1075,9 @@ class _PowerCard extends ConsumerWidget {
     final online = device.status.isOnline;
     final tm = online ? ref.watch(telemetryProvider(device.id)).value : null;
     final battery = tm?.battery ?? (online ? device.battery?.toDouble() : null);
-    final minutes = battery == null ? null : (battery * 1.3).round();
+    // 剩余时间没有真实来源，只在演示数据里估算。
+    final demo = ref.watch(liveRobotProvider) == null;
+    final minutes = battery == null || !demo ? null : (battery * 1.3).round();
 
     Widget metric(String k, String v) => Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1014,7 +1093,11 @@ class _PowerCard extends ConsumerWidget {
       gap: AppSpacing.x3,
       trailing: Text(
         minutes == null
-            ? (online ? '暂无电量数据' : '离线')
+            ? (!online
+                  ? '离线'
+                  : battery == null
+                  ? '暂无电量数据'
+                  : '')
             : minutes >= 60
             ? '预计剩余 ${minutes ~/ 60} 小时 ${minutes % 60} 分'
             : '预计剩余 $minutes 分',
@@ -1222,10 +1305,6 @@ class _LogCard extends ConsumerWidget {
     return AppCard(
       title: '指令日志',
       gap: AppSpacing.x2,
-      trailing: Semantics(
-        link: true,
-        child: Text('全部', style: context.type.subhead.copyWith(color: c.link)),
-      ),
       child: log.isEmpty
           ? Text(
               '暂无指令',

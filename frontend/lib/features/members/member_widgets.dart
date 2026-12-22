@@ -5,6 +5,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import '../../data/repositories/repositories.dart';
 
 /// 角色标签配色（Roles.dc.html ROLES）：管理员紫、管理者蓝、使用者绿、观察者灰。
@@ -142,8 +143,8 @@ Future<bool> runMemberAction(
     await action(ref.read(memberRepositoryProvider));
     if (success != null) ui.notify(BannerKind.success, success);
     return true;
-  } on MemberException catch (e) {
-    ui.notify(BannerKind.warning, e.message);
+  } on Object catch (e) {
+    ui.notify(BannerKind.warning, errorText(e));
     return false;
   }
 }

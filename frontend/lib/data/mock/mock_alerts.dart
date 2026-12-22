@@ -131,6 +131,12 @@ class MockAlertRepository implements AlertRepository {
   Stream<List<Alert>> watchAlerts() => _alerts.watch();
 
   @override
+  Stream<List<AlertEvent>> watchTimeline(String alertId) => _alerts.watch().map(
+    (list) =>
+        list.where((a) => a.id == alertId).firstOrNull?.events ?? const [],
+  );
+
+  @override
   Future<AlertHistory> history(String alertId) async {
     final peak = MockOpsData.alertPeaks[alertId] ?? 40;
     return AlertHistory(values: MockOpsData.alertSeries(peak), threshold: 70);

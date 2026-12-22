@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' show Offset;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -97,19 +98,51 @@ class MissionsUi extends Notifier<MissionsUiState> {
 final missionsUiProvider =
     NotifierProvider.autoDispose<MissionsUi, MissionsUiState>(MissionsUi.new);
 
+/// 当前显示的地图：选中的已不存在（或从未选过）时用第一张。
+final activeMapIdProvider = Provider.autoDispose<String>((ref) {
+  final picked = ref.watch(missionsUiProvider.select((s) => s.mapId));
+  final maps = ref.watch(mapsProvider).value ?? const <SiteMap>[];
+  if (maps.isEmpty || maps.any((m) => m.id == picked)) return picked;
+  return maps.first.id;
+});
+
 /// 当前地图上被选中的任务。
 final selectedMissionProvider = Provider.autoDispose<Mission?>((ref) {
   final ui = ref.watch(missionsUiProvider);
+  final mapId = ref.watch(activeMapIdProvider);
   final missions = ref.watch(missionsProvider).value ?? const <Mission>[];
-  final onMap = missions.where((m) => m.mapId == ui.mapId);
+  final onMap = missions.where((m) => m.mapId == mapId);
   return onMap.where((m) => m.id == ui.missionId).firstOrNull ??
       onMap.where((m) => m.waypoints.isNotEmpty).firstOrNull ??
       onMap.firstOrNull;
 });
 
 final selectedMapProvider = Provider.autoDispose<SiteMap?>((ref) {
-  final id = ref.watch(missionsUiProvider).mapId;
-  return ref.watch(mapsProvider).value?.where((m) => m.id == id).firstOrNull;
+  final id = ref.watch(activeMapIdProvider);
+  final map = ref
+      .watch(mapsProvider)
+      .value
+      ?.where((m) => m.id == id)
+      .firstOrNull;
+  if (map == null || ref.watch(demoProvider)) return map;
+  // 真实位置来自遥测：只画定位在这张地图上的在线设备。
+  final positions = <String, Offset>{};
+  final headings = <String, double>{};
+  for (final d in ref.watch(devicesProvider).value ?? const <Device>[]) {
+    if (!d.status.isOnline) continue;
+    final at = ref.watch(
+      telemetryProvider(d.id).select((t) {
+        final v = t.value;
+        if (v == null || v.mapId != id) return null;
+        double round(double x) => (x * 10).round() / 10;
+        return (round(v.pose.x), round(v.pose.y), round(v.pose.yaw));
+      }),
+    );
+    if (at == null) continue;
+    positions[d.id] = map.fromMeters(Offset(at.$1, at.$2));
+    headings[d.id] = math.pi / 2 - at.$3;
+  }
+  return map.copyWith(devicePositions: positions, deviceHeadings: headings);
 });
 
 /// 巡检速度（m/s）与每个动作的平均耗时，用于估算路线时长。

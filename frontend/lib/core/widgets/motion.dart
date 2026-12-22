@@ -61,7 +61,12 @@ class PopIn extends StatelessWidget {
       switchOutCurve: Curves.easeIn,
       transitionBuilder: (child, animation) {
         final fade = FadeTransition(
-          opacity: CurvedAnimation(parent: animation, curve: Curves.easeOut),
+          // 弹簧曲线会略微超过 1，透明度要先收回到 0–1。
+          opacity: animation.drive(
+            Animatable.fromCallback(
+              (v) => Curves.easeOut.transform(v.clamp(0.0, 1.0)),
+            ),
+          ),
           child: child,
         );
         if (reduced) return fade;

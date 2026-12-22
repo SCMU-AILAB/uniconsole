@@ -8,6 +8,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import '../../data/repositories/repositories.dart';
 import '../devices/device_widgets.dart';
 
@@ -113,8 +114,8 @@ class _LeasesPageState extends ConsumerState<LeasesPage> {
     try {
       await f();
       _ui.notify(BannerKind.success, success);
-    } on LeaseException catch (e) {
-      _ui.notify(BannerKind.warning, e.message);
+    } on Object catch (e) {
+      _ui.notify(BannerKind.warning, errorText(e));
     }
   }
 
@@ -140,7 +141,12 @@ class _LeasesPageState extends ConsumerState<LeasesPage> {
     final queued = lease?.queue.any((r) => r.userId == me?.id) ?? false;
 
     Future<void> request() async {
-      final r = await ref.read(leaseRepositoryProvider).acquire(selected.id);
+      LeaseRequestResult? r;
+      final ok = await ref.guard(
+        () async =>
+            r = await ref.read(leaseRepositoryProvider).acquire(selected.id),
+      );
+      if (!ok) return;
       final holder = ref.read(leaseHolderNameProvider(selected.id));
       _ui.notify(
         BannerKind.success,

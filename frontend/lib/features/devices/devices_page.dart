@@ -9,6 +9,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import 'add_device.dart';
 import 'device_inspector.dart';
 import 'device_widgets.dart';
 
@@ -144,6 +145,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
 
   @override
   Widget build(BuildContext context) {
+    final admin =
+        ref.watch(currentUserProvider).value?.role == MemberRole.admin;
     final c = context.colors;
     final t = context.type;
     final all = ref.watch(devicesProvider).value ?? const <Device>[];
@@ -194,12 +197,13 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
               onPressed: toggle,
             ),
           ),
-          AppIconButton(
-            icon: AppIcons.plus,
-            label: '添加设备',
-            style: IconButtonStyle.circle,
-            onPressed: () {},
-          ),
+          if (admin)
+            AppIconButton(
+              icon: AppIcons.plus,
+              label: '添加设备',
+              style: IconButtonStyle.circle,
+              onPressed: () => showAddDevice(context, ref),
+            ),
         ],
         gap: AppSpacing.x3,
         children: [
@@ -234,7 +238,12 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       actions: [
         filter,
         search,
-        PrimaryButton(label: '添加设备', icon: AppIcons.plus, onPressed: () {}),
+        if (admin)
+          PrimaryButton(
+            label: '添加设备',
+            icon: AppIcons.plus,
+            onPressed: () => showAddDevice(context, ref),
+          ),
       ],
       inspectorLabel: '设备详情',
       inspector: selectedId == null

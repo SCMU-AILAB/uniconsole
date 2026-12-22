@@ -133,7 +133,9 @@ class AlertDetailPage extends ConsumerWidget {
           header: '处理时间线',
           dividerIndent: 37,
           children: [
-            for (final e in a.events)
+            for (final e
+                in ref.watch(alertTimelineProvider(a.id)).value ??
+                    const <AlertEvent>[])
               MergeSemantics(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(

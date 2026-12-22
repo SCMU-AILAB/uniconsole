@@ -84,7 +84,7 @@ class FleetSession {
     this.controlMode = '领队-跟随',
     this.clockSync = 'PTP · 局域网',
     this.lostLinkAction = '原地趴下',
-    this.clockSkew = const Duration(milliseconds: 3),
+    this.clockSkew,
     this.timeline = const [],
     this.timelineLength = const Duration(seconds: 16),
     this.lastReceipt,
@@ -109,7 +109,9 @@ class FleetSession {
   final String controlMode;
   final String clockSync;
   final String lostLinkAction;
-  final Duration clockSkew;
+
+  /// 没有时钟同步数据时为 null。
+  final Duration? clockSkew;
   final List<TrackAction> timeline;
   final Duration timelineLength;
   final FleetReceipt? lastReceipt;

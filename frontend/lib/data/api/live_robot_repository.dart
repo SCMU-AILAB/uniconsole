@@ -14,6 +14,16 @@ Map<String, dynamic> jsonMap(Object? value) =>
     (value as Map).cast<String, dynamic>();
 List<Map<String, dynamic>> jsonRows(Object? value) =>
     (value as List).map(jsonMap).toList();
+EstopResult estopResultFromJson(Map<String, dynamic> j) {
+  List<String> ids(String key) =>
+      (j[key] as List? ?? const []).whereType<String>().toList();
+  return EstopResult(
+    confirmed: ids('confirmed'),
+    unconfirmed: ids('unconfirmed'),
+    stillStopped: ids('still_stopped'),
+  );
+}
+
 DateTime? jsonTime(Object? value) => DateTime.tryParse('$value')?.toLocal();
 
 /// Server envelope: id length u8, UTF-8 id, timestamp i64 LE, pairs f32 LE.
@@ -43,6 +53,10 @@ DateTime? jsonTime(Object? value) => DateTime.tryParse('$value')?.toLocal();
   }
 }
 
+/// 服务端新增枚举值时，旧客户端按 [fallback] 显示，不能整页报错。
+T enumOr<T extends Enum>(List<T> values, Object? name, T fallback) =>
+    values.where((v) => v.name == name).firstOrNull ?? fallback;
+
 double number(Object? value, [double fallback = 0]) =>
     (value as num?)?.toDouble() ?? fallback;
 
@@ -69,10 +83,10 @@ Device deviceFromJson(Map<String, dynamic> j) {
     name: j['name'],
     code: j['code'],
     model: j['model'],
-    kind: DeviceKind.values.byName(j['kind']),
+    kind: enumOr(DeviceKind.values, j['kind'], DeviceKind.other),
     status: j['online'] == false
         ? DeviceStatus.offline
-        : DeviceStatus.values.byName(j['status']),
+        : enumOr(DeviceStatus.values, j['status'], DeviceStatus.online),
     battery: (j['battery'] as num?)?.round(),
     latencyMs: (j['latency_ms'] as num?)?.round(),
     location: j['location'] ?? '',
@@ -119,6 +133,7 @@ Telemetry telemetryFromJson(Map<String, dynamic> j) {
     current: optional('current'),
     batteryTemp: (extra['battery_temp'] as num?)?.toDouble(),
     pose: Pose(number(pose['x']), number(pose['y']), number(pose['yaw'])),
+    mapId: j['map_id'],
     mode: j['mode'],
     accel: values(extra['acc']),
     locConfidence: (extra['loc_confidence'] as num?)?.toDouble(),
@@ -128,7 +143,11 @@ Telemetry telemetryFromJson(Map<String, dynamic> j) {
 
 Lease leaseFromJson(Map<String, dynamic> j) => Lease(
   deviceId: j['device_id'],
-  holderKind: LeaseHolderKind.values.byName(j['holder_kind']),
+  holderKind: enumOr(
+    LeaseHolderKind.values,
+    j['holder_kind'],
+    LeaseHolderKind.task,
+  ),
   holderId: j['holder_id'],
   source: j['source'] ?? '',
   acquiredAt: jsonTime(j['acquired_at']),
@@ -154,10 +173,16 @@ class LiveRobotRepository
         LeaseRepository,
         SensorRepository,
         CameraSignaling {
-  LiveRobotRepository(this.api) {
+  LiveRobotRepository(this.api, {this.onAccessChanged}) {
     unawaited(_connect());
   }
   final ApiClient api;
+
+  /// 服务端以 4001 断开（会话失效或权限变化）时调用。
+  final Future<void> Function()? onAccessChanged;
+
+  /// 会话失效或权限变化（API §2）。
+  static const closeAccessChanged = 4001;
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final _connection = StreamController<bool>.broadcast();
   final _latest = <String, Telemetry>{};
@@ -184,9 +209,10 @@ class LiveRobotRepository
     String deviceId,
     String sessionId,
   ) => _events.stream.where((e) {
-    // Older servers return unscoped errors. Surface them, retaining the
-    // existing disconnect/stop protection for these ambiguous failures.
-    if (e['type'] == 'error' && e['session_id'] == null) return true;
+    // 旧服务端的错误不带 request / session_id，无法判断来源，仍然交给视频处理。
+    if (e['type'] == 'error' && e['session_id'] == null) {
+      return e['request'] == null;
+    }
     return e['device_id'] == deviceId &&
         e['session_id'] == sessionId &&
         const {
@@ -285,19 +311,18 @@ class LiveRobotRepository
           continue;
         }
         if (raw is! String) continue;
-        final j = jsonMap(jsonDecode(raw));
+        final Map<String, dynamic> j;
+        try {
+          j = jsonMap(jsonDecode(raw));
+        } on Object {
+          continue; // 一条坏消息不能断开控制连接。
+        }
         if (j['type'] == 'telemetry') {
           _latest[j['device_id']] = telemetryFromJson(j);
           final lidar = (j['extra'] as Map?)?['lidar'];
           if (lidar is Map) _lidarInfo[j['device_id']] = jsonMap(lidar);
         }
-        if (j['type'] == 'error') {
-          for (final id in _driving.toList()) {
-            _log(id, '${j['message']}');
-          }
-          // 权限/急停拒绝后关闭连接，让输入端清空当前按键。
-          unawaited(ws.close());
-        }
+        if (j['type'] == 'error') _onError(ws, j);
         _events.add(j);
       }
     } catch (e) {
@@ -305,6 +330,9 @@ class LiveRobotRepository
       // 网络断开由连接流显示；重连后重新订阅，不重放控制帧。
     } finally {
       client.close(force: true);
+      if (_socket?.closeCode == closeAccessChanged && !_disposed) {
+        unawaited(onAccessChanged?.call());
+      }
       _socket = null;
       _latest.clear();
       _lidarInfo.clear();
@@ -316,10 +344,77 @@ class LiveRobotRepository
     }
   }
 
+  /// 一条上行消息失败只影响它自己：移动被拒绝时让输入端清空按键，其余只记日志。
+  void _onError(WebSocket ws, Map<String, dynamic> j) {
+    final request = j['request'];
+    if (request == null) {
+      // 旧服务端：分不清来源，按最保守的方式断开，触发断线停止。
+      for (final id in _driving.toList()) {
+        _log(id, '${j['message']}');
+      }
+      unawaited(ws.close());
+      return;
+    }
+    final id = j['device_id'];
+    if (id is! String) return;
+    if (request == 'move') {
+      _driving.remove(id);
+      _moveRejected.add(id);
+    }
+    if (request == 'move' || request == 'stop') _log(id, '${j['message']}');
+  }
+
+  final _moveRejected = StreamController<String>.broadcast();
+
+  @override
+  Stream<String> watchMoveRejected() => _moveRejected.stream;
+
+  /// 触发急停。实时连接已经建立、不查数据库，最快；半秒没有结果就同时走 REST，
+  /// 取先到的结果。重复触发对机器人无害。
+  Future<EstopResult> triggerEstop(
+    String? deviceId,
+    Future<EstopResult> Function() rest,
+  ) async {
+    if (!connected) return rest();
+    final done = Completer<EstopResult>();
+    final sub = _events.stream
+        .where((e) => e['type'] == 'estop_result' && e['device_id'] == deviceId)
+        .listen((e) {
+          if (!done.isCompleted) {
+            done.complete(estopResultFromJson(e));
+          }
+        });
+    try {
+      _socket!.add(jsonEncode({'type': 'estop', 'device_id': deviceId}));
+      return await done.future.timeout(
+        const Duration(milliseconds: 500),
+        onTimeout: () {
+          unawaited(
+            rest().then<void>(
+              (r) {
+                if (!done.isCompleted) done.complete(r);
+              },
+              onError: (Object e, StackTrace st) {
+                if (!done.isCompleted) done.completeError(e, st);
+              },
+            ),
+          );
+          return done.future;
+        },
+      );
+    } finally {
+      unawaited(sub.cancel());
+    }
+  }
+
   /// 快照 + 事件失效通知 + 定时校准，取消监听时释放定时器。
   Stream<T> poll<T>(
     Future<T> Function() read, {
     Set<String> events = const {},
+
+    /// `changed` 事件只关心这些资源；为空表示全部。
+    Set<String> resources = const {},
+    Duration every = const Duration(seconds: 3),
   }) => Stream<T>.multi((out) {
     var cancelled = false, busy = false, again = false;
     Future<void> refresh() async {
@@ -344,11 +439,15 @@ class LiveRobotRepository
     }
 
     final sub = _events.stream.listen((e) {
-      if (e['type'] == 'connected' || events.contains(e['type'])) {
+      final type = e['type'];
+      if (type == 'connected' ||
+          type == 'resync' ||
+          events.contains(type) ||
+          (type == 'changed' && resources.contains(e['resource']))) {
         unawaited(refresh());
       }
     });
-    final timer = Timer.periodic(const Duration(seconds: 3), (_) => refresh());
+    final timer = Timer.periodic(every, (_) => refresh());
     out.onCancel = () {
       cancelled = true;
       timer.cancel();
@@ -363,6 +462,26 @@ class LiveRobotRepository
         jsonRows(await api.get('/devices')).map(deviceFromJson).toList(),
     events: {'device_status', 'changed', 'lease_changed'},
   );
+  @override
+  Future<String> addDevice(DeviceDraft draft) async {
+    final j = jsonMap(
+      await api.post('/devices', {
+        'id': draft.id,
+        'code': draft.id.toUpperCase(),
+        'name': draft.name,
+        'model': draft.model,
+        'kind': draft.kind.name,
+      }),
+    );
+    notifyLocal('device_status');
+    return j['token'];
+  }
+
+  /// 服务端发给本人的提示：控制权被收回、任务暂停、告警升级等。
+  Stream<({bool warning, String text})> watchNotices() => _events.stream
+      .where((e) => e['type'] == 'notice' && e['text'] is String)
+      .map((e) => (warning: e['level'] == 'warning', text: e['text']));
+
   @override
   Stream<List<DeviceGroup>> watchGroups() => poll(
     () async => [
@@ -476,9 +595,24 @@ class LiveRobotRepository
     events: {'estop'},
   );
   @override
-  Future<void> setEstop(String deviceId, {required bool active}) async {
-    await api.post('${_device(deviceId)}/estop', {'active': active});
-    if (!_disposed) _events.add({'type': 'estop'});
+  Future<EstopResult> setEstop(String deviceId, {required bool active}) async {
+    Future<EstopResult> rest() async {
+      final j = jsonMap(
+        await api.post('${_device(deviceId)}/estop', {'active': active}),
+      );
+      return j['confirmed'] == true
+          ? EstopResult(confirmed: [deviceId])
+          : EstopResult(unconfirmed: [deviceId]);
+    }
+
+    final r = active ? await triggerEstop(deviceId, rest) : await rest();
+    notifyLocal('estop');
+    return r;
+  }
+
+  /// 自己的操作完成后立即刷新对应数据，不等服务端推送。
+  void notifyLocal(String type, [String? resource]) {
+    if (!_disposed) _events.add({'type': type, 'resource': ?resource});
   }
 
   @override
@@ -655,6 +789,7 @@ class LiveRobotRepository
     _connection.add(false);
     unawaited(_events.close());
     unawaited(_cloudEvents.close());
+    unawaited(_moveRejected.close());
     unawaited(_connection.close());
   }
 }

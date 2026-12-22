@@ -1,7 +1,6 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -12,6 +11,8 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/estop.dart';
+import '../common/notice.dart';
 import 'fleet_widgets.dart';
 
 /// 同步指令（Fleet.dc.html「同步指令」）。
@@ -39,8 +40,11 @@ enum SyncCommand {
       'formation': s.formation.name,
     }),
     hello => const ActionCommand('hello'),
-    voice => ActionCommand('speak', {'text': text ?? ''}, false),
+    voice => ActionCommand('say', {'text': text ?? ''}, false),
   };
+
+  /// 需要机器人之间互相定位。
+  bool get needsFormation => this == follow || this == forward;
 
   /// 急停中仍可下发的指令（§8.1：只保留趴下；语音不运动）。
   bool get allowedInEstop => this == voice;
@@ -130,10 +134,16 @@ class FleetActions {
   Future<void> _guard(Future<void> Function() f) async {
     try {
       await f();
-    } on FleetException catch (e) {
-      _ui.notify(BannerKind.warning, e.message);
+    } on Object catch (e) {
+      _ui.notify(BannerKind.warning, errorText(e));
     }
   }
+
+  /// 全局急停解除后恢复会话，需要发起人确认现场安全。
+  Future<void> resume() => _guard(() async {
+    await ref.read(fleetRepositoryProvider).resume(sessionId);
+    _ui.dismiss();
+  });
 
   Future<void> toggle(String deviceId, bool joined) => _guard(
     () => ref
@@ -175,15 +185,22 @@ class FleetActions {
     });
   }
 
-  /// 全体急停 / 解除：任何人都可以触发（§8.1），不需要会话权限。
-  Future<void> toggleEstop() async {
+  /// 全体急停：任何人都可以触发（§8.1），不需要会话权限。只触发、不解除。
+  Future<void> triggerEstop() async {
+    final s = ref.read(fleetSessionProvider(sessionId));
+    if (s == null) return;
+    await ref.read(estopActionsProvider).trigger(s.deviceIds);
+  }
+
+  /// 急停按钮：全部已急停时变成「解除」，需要确认。
+  Future<void> pressEstop(BuildContext context) async {
     final s = ref.read(fleetSessionProvider(sessionId));
     if (s == null || s.deviceIds.isEmpty) return;
-    final repo = ref.read(controlRepositoryProvider);
-    final engaged = allEstopped(ref, s);
-    await Future.wait([
-      for (final id in s.deviceIds) repo.setEstop(id, active: !engaged),
-    ]);
+    if (allEstopped(ref, s)) {
+      await confirmReleaseEstop(context, ref, s.deviceIds);
+    } else {
+      await triggerEstop();
+    }
   }
 
   Future<void> savePreset(BuildContext context) async {
@@ -216,8 +233,12 @@ class FleetActions {
       destructive: true,
     );
     if (!ok || !context.mounted) return;
-    await _guard(() => ref.read(fleetRepositoryProvider).end(sessionId));
-    if (context.mounted) context.go(Routes.fleetHome);
+    var ended = false;
+    await _guard(() async {
+      await ref.read(fleetRepositoryProvider).end(sessionId);
+      ended = true;
+    });
+    if (ended && context.mounted) context.go(Routes.fleetHome);
   }
 }
 
@@ -255,17 +276,10 @@ class _SessionPage extends ConsumerStatefulWidget {
 }
 
 class _SessionPageState extends ConsumerState<_SessionPage> {
-  final _focus = FocusNode(debugLabel: 'fleet');
-
-  @override
-  void dispose() {
-    _focus.dispose();
-    super.dispose();
-  }
-
   @override
   Widget build(BuildContext context) {
     final s = widget.session;
+    final globalEstop = ref.watch(fleetSummaryProvider).globalEstop;
     final actions = FleetActions(ref, s.id);
     final ui = ref.watch(fleetUiProvider(s.id));
     final canOperate = ref.watch(canOperateSessionProvider(s.id));
@@ -285,10 +299,10 @@ class _SessionPageState extends ConsumerState<_SessionPage> {
       releaseLabel: '解除急停',
       engaged: engaged,
       compact: mobile,
-      onPressed: s.deviceIds.isEmpty ? null : actions.toggleEstop,
+      onPressed: s.deviceIds.isEmpty ? null : () => actions.pressEstop(context),
     );
 
-    final banners = Presence(
+    final state = Presence(
       child: !canOperate
           ? Padding(
               key: const ValueKey('readonly'),
@@ -299,13 +313,22 @@ class _SessionPageState extends ConsumerState<_SessionPage> {
               ),
             )
           : s.paused
-          ? const Padding(
-              key: ValueKey('paused'),
-              padding: EdgeInsets.only(bottom: AppSpacing.x4),
-              child: AppBanner(
-                kind: BannerKind.emergency,
-                message: '全局急停中 · 会话已暂停，解除后才能下发指令',
-              ),
+          ? Padding(
+              key: const ValueKey('paused'),
+              padding: const EdgeInsets.only(bottom: AppSpacing.x4),
+              child: globalEstop
+                  ? const AppBanner(
+                      kind: BannerKind.emergency,
+                      message: '全局急停中 · 会话已暂停，解除后才能下发指令',
+                    )
+                  : AppBanner(
+                      kind: BannerKind.warning,
+                      message: '全局急停已解除 · 确认现场安全后恢复会话',
+                      action: SecondaryButton(
+                        label: '恢复会话',
+                        onPressed: actions.resume,
+                      ),
+                    ),
             )
           : estops.isNotEmpty
           ? Padding(
@@ -316,13 +339,23 @@ class _SessionPageState extends ConsumerState<_SessionPage> {
                 message: '${estops.length} 台设备急停中 · 运动指令已禁用',
               ),
             )
-          : ui.notice != null
-          ? Padding(
-              key: ValueKey(ui.notice),
-              padding: const EdgeInsets.only(bottom: AppSpacing.x4),
-              child: AppBanner(kind: ui.notice!.$1, message: ui.notice!.$2),
-            )
           : null,
+    );
+    // 操作结果单独显示：不能被「已暂停」「急停中」盖住。
+    final banners = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Presence(
+          child: ui.notice == null
+              ? null
+              : Padding(
+                  key: ValueKey(ui.notice),
+                  padding: const EdgeInsets.only(bottom: AppSpacing.x4),
+                  child: AppBanner(kind: ui.notice!.$1, message: ui.notice!.$2),
+                ),
+        ),
+        state,
+      ],
     );
 
     final map = FormationMap(
@@ -352,17 +385,9 @@ class _SessionPageState extends ConsumerState<_SessionPage> {
       ],
     );
 
-    return Focus(
-      focusNode: _focus,
-      autofocus: true,
-      // 空格 = 全体急停（§8.1）。
-      onKeyEvent: (_, e) {
-        if (e.logicalKey != LogicalKeyboardKey.space) {
-          return KeyEventResult.ignored;
-        }
-        if (e is KeyDownEvent) actions.toggleEstop();
-        return KeyEventResult.handled;
-      },
+    // 空格 = 全体急停（§8.1）。
+    return SpaceEstop(
+      onTrigger: actions.triggerEstop,
       child: AppPage(
         title: '${s.name} · ${s.title}',
         mobileTitle: '联调 #${s.number}',
@@ -460,15 +485,16 @@ class _SyncPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = session;
     if (s.paused) {
-      return const StatusPill(tone: StatusTone.critical, label: '已暂停 · 全局急停');
+      return const StatusPill(tone: StatusTone.critical, label: '已暂停');
     }
     if (s.deviceIds.isEmpty) {
       return const StatusPill(tone: StatusTone.offline, label: '未选择设备');
     }
     return StatusPill(
       tone: StatusTone.online,
-      label:
-          '${s.deviceIds.length} 台已同步 · 时钟偏差 ≤ ${s.clockSkew.inMilliseconds} ms',
+      label: s.clockSkew == null
+          ? '${s.deviceIds.length} 台已加入'
+          : '${s.deviceIds.length} 台已同步 · 时钟偏差 ≤ ${s.clockSkew!.inMilliseconds} ms',
     );
   }
 }

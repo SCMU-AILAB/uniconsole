@@ -22,6 +22,7 @@ class Telemetry {
     this.current,
     this.batteryTemp,
     this.pose = const Pose(0, 0, 0),
+    this.mapId,
     this.mode,
     this.accel = const [0, 0, 9.8],
     this.locConfidence,
@@ -56,6 +57,9 @@ class Telemetry {
   final double? current;
   final double? batteryTemp;
   final Pose pose;
+
+  /// [pose] 所在的地图；没有在地图上定位时为 null。
+  final String? mapId;
 
   /// 当前运动模式（[MotionMode] 的名字）。
   final String? mode;

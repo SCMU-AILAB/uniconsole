@@ -5,6 +5,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import 'alert_widgets.dart';
 
 /// 告警规则（Alerts.dc.html 右栏）：名称 + 条件说明 + 开关。
@@ -25,7 +26,8 @@ class AlertRulesCard extends ConsumerWidget {
             trailing: AppSwitch(
               value: r.enabled,
               semanticLabel: r.name,
-              onChanged: (v) => repo.setRuleEnabled(r.id, enabled: v),
+              onChanged: (v) =>
+                  ref.guard(() => repo.setRuleEnabled(r.id, enabled: v)),
             ),
           ),
       ],
@@ -42,7 +44,8 @@ class NotifyChannelsCard extends ConsumerWidget {
     final channels =
         ref.watch(notifyChannelsProvider).value ?? const <NotifyChannel>[];
     final roster = ref.watch(onCallRosterProvider).value;
-    String name(String id) => ref.watch(memberNameProvider(id)) ?? id;
+    String name(String? id) =>
+        id == null ? '未设置' : ref.watch(memberNameProvider(id)) ?? id;
     return _ListCard(
       title: '通知渠道',
       rows: [
@@ -155,7 +158,8 @@ Widget _flexIf(bool expand, Widget child) =>
 Future<void> showRosterDialog(BuildContext context, WidgetRef ref) {
   final roster = ref.read(onCallRosterProvider).value;
   if (roster == null) return Future.value();
-  String name(String id) => ref.read(memberNameProvider(id)) ?? id;
+  String name(String? id) =>
+      id == null ? '（未设置）' : ref.read(memberNameProvider(id)) ?? id;
   final now = DateTime.now();
   final monday = DateTime(
     now.year,
@@ -226,17 +230,20 @@ Future<void> showNewRuleDialog(BuildContext context, WidgetRef ref) async {
     builder: (context) => const _NewRuleDialog(),
   );
   if (draft == null) return;
-  await ref
-      .read(alertRepositoryProvider)
-      .addRule(
-        name: draft.name,
-        metric: draft.metric,
-        op: draft.op,
-        threshold: draft.threshold!,
-        duration: draft.duration,
-        severity: draft.severity,
-        autoAction: draft.autoAction,
-      );
+  final ok = await ref.guard(
+    () => ref
+        .read(alertRepositoryProvider)
+        .addRule(
+          name: draft.name,
+          metric: draft.metric,
+          op: draft.op,
+          threshold: draft.threshold!,
+          duration: draft.duration,
+          severity: draft.severity,
+          autoAction: draft.autoAction,
+        ),
+  );
+  if (!ok) return;
   ref
       .read(alertsUiProvider.notifier)
       .notify(BannerKind.success, '已新建规则「${draft.name}」');

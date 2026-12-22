@@ -5,6 +5,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 
 // ---- 页面状态 ----
 
@@ -557,9 +558,9 @@ PlanCallbacks planCallbacks(
 }) {
   final repo = ref.read(agentRepositoryProvider);
   return PlanCallbacks(
-    run: () => repo.runPlan(plan.id),
-    abort: () => repo.abortPlan(plan.id),
-    cancel: () => repo.cancelPlan(plan.id),
+    run: () => ref.guard(() => repo.runPlan(plan.id)),
+    abort: () => ref.guard(() => repo.abortPlan(plan.id)),
+    cancel: () => ref.guard(() => repo.cancelPlan(plan.id)),
     edit: () {
       final conv = ref.read(conversationProvider).value;
       final i = conv?.messages.indexWhere((m) => m.plan?.id == plan.id) ?? -1;

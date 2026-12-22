@@ -19,9 +19,15 @@ String clipLength(Duration d) => d.inHours > 0
     ? '${d.inHours}:${_two(d.inMinutes % 60)}:${_two(d.inSeconds % 60)}'
     : '${_two(d.inMinutes)}:${_two(d.inSeconds % 60)}';
 
-String gb(int bytes) => '${(bytes / 1e9).toStringAsFixed(1)} GB';
+String gb(int bytes) => bytes >= 1e8
+    ? '${(bytes / 1e9).toStringAsFixed(1)} GB'
+    : bytes >= 1e6
+    ? '${(bytes / 1e6).toStringAsFixed(1)} MB'
+    : '${(bytes / 1e3).ceil()} KB';
 
-String _storage(int bytes) => bytes >= 1e12
+String _storage(int bytes) => bytes < 1e9
+    ? gb(bytes)
+    : bytes >= 1e12
     ? '${(bytes / 1e12).toStringAsFixed(bytes % 1e12 == 0 ? 0 : 1)} TB'
     : '${(bytes / 1e9).round()} GB';
 
@@ -104,7 +110,7 @@ class _RecordingLibraryState extends ConsumerState<RecordingLibrary> {
     }
     final footer = storage == null
         ? null
-        : '自动录制：${storage.autoRules.join(' · ')} · 保留 ${storage.retention.inDays} 天（已用 ${_storage(storage.usedBytes)} / ${_storage(storage.totalBytes)}）';
+        : '自动录制：${storage.autoRules.join(' · ')} · 保留 ${storage.retention.inDays} 天（已用 ${_storage(storage.usedBytes)}${storage.totalBytes == null ? '' : ' / ${_storage(storage.totalBytes!)}'}）';
 
     final search = SearchField(
       hint: '设备、标签、日期',
@@ -395,7 +401,9 @@ class ReplayPanels extends ConsumerWidget {
     );
 
     final path = samples?.trajectory ?? const <Offset>[];
-    final (traveled, at) = _along(path, position);
+    final (traveled, at) = ref.watch(demoProvider)
+        ? _along(path, position)
+        : _atTime(path, position);
     final trajectory = AspectRatio(
       aspectRatio: 16 / 9,
       child: FloorMapView(
@@ -436,7 +444,15 @@ class ReplayPanels extends ConsumerWidget {
 
     return LayoutBuilder(
       builder: (context, box) {
-        final panels = [video, cloud, chart, trajectory];
+        final kinds = {for (final tr in recording.tracks) tr.kind};
+        final hasVideo = kinds.contains(TrackKind.video);
+        final hasCloud = kinds.contains(TrackKind.pointCloud);
+        final panels = [
+          if (hasVideo) video,
+          if (hasCloud) cloud,
+          chart,
+          trajectory,
+        ];
         if (box.maxWidth < 400) {
           return Column(
             children: [
@@ -457,13 +473,25 @@ class ReplayPanels extends ConsumerWidget {
         );
         return Column(
           children: [
-            pair(video, cloud),
-            const SizedBox(height: AppSpacing.x3),
+            if (hasVideo || hasCloud) ...[
+              pair(video, cloud),
+              const SizedBox(height: AppSpacing.x3),
+            ],
             pair(chart, trajectory),
           ],
         );
       },
     );
+  }
+
+  /// 轨迹点按时间等分：直接按时间取位置，停留时标记也停住。
+  static (List<Offset>, Offset?) _atTime(List<Offset> path, double f) {
+    if (path.length < 2) return (path, path.firstOrNull);
+    final x = f.clamp(0.0, 1.0) * (path.length - 1);
+    final i = x.floor();
+    if (i >= path.length - 1) return (path, path.last);
+    final p = Offset.lerp(path[i], path[i + 1], x - i)!;
+    return ([...path.take(i + 1), p], p);
   }
 
   /// 按路径长度比例取出已走过的部分和当前位置。

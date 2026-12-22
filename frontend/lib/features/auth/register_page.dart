@@ -128,6 +128,12 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
         _error = e.message;
       });
       if (e.retryAfter case final d?) _countdown(d);
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = '操作失败，请检查服务器地址后重试';
+      });
     }
   }
 
@@ -178,6 +184,12 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
         } else if (e.message.contains('账号')) {
           _focusLater(_handleFocus);
         }
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = '操作失败，请检查服务器地址后重试';
       });
     }
   }

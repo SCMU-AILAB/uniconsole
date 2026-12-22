@@ -38,6 +38,12 @@ class MockMissionRepository implements MissionRepository {
   void dispose() => _remap?.cancel();
 
   @override
+  bool get canRemap => true;
+
+  @override
+  bool get executesOnlySkills => false;
+
+  @override
   Stream<List<SiteMap>> watchMaps() => _maps.watch();
 
   @override
@@ -69,6 +75,18 @@ class MockMissionRepository implements MissionRepository {
   @override
   Future<void> setState(String missionId, MissionState state) async {
     _replace(missionId, (m) => m.copyWith(state: state));
+  }
+
+  @override
+  Future<void> configure(
+    String missionId, {
+    MissionAssignee? assignee,
+    String? schedule,
+  }) async {
+    _replace(
+      missionId,
+      (m) => m.copyWith(assignee: assignee, schedule: schedule),
+    );
   }
 
   @override

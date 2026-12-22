@@ -136,6 +136,19 @@ void main() {
     await signaling.dispose();
   });
 
+  test('画面停滞要提示，恢复后取消', () async {
+    session.start();
+    await flush();
+    var changes = 0;
+    session.addListener(() => changes++);
+    peer.onStall?.call(true);
+    expect(session.stalled, isTrue);
+    peer.onStall?.call(true);
+    expect(changes, 1);
+    peer.onStall?.call(false);
+    expect(session.stalled, isFalse);
+  });
+
   test('offer precedes local ICE; remote ICE waits for answer; first frame marks playing', () async {
     session.start();
     await flush();

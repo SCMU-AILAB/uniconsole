@@ -8,6 +8,8 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../../data/repositories/repositories.dart';
+import '../common/notice.dart';
 
 /// 告警级别 → 状态色（提示用「任务中 / 信息」蓝）。
 StatusTone severityTone(AlertSeverity s) => switch (s) {
@@ -172,11 +174,12 @@ class AlertActions {
   void _notify(BannerKind kind, String text) =>
       ref.read(alertsUiProvider.notifier).notify(kind, text);
 
-  Future<void> acknowledge() =>
-      ref.read(alertRepositoryProvider).acknowledge(alert.id);
+  AlertRepository get _repo => ref.read(alertRepositoryProvider);
+
+  Future<void> acknowledge() => ref.guard(() => _repo.acknowledge(alert.id));
 
   Future<void> assign(String memberId) async {
-    await ref.read(alertRepositoryProvider).assign(alert.id, memberId);
+    if (!await ref.guard(() => _repo.assign(alert.id, memberId))) return;
     _notify(
       BannerKind.success,
       '已指派给 ${ref.read(memberNameProvider(memberId)) ?? memberId}',
@@ -185,7 +188,7 @@ class AlertActions {
 
   Future<bool> close(String note) async {
     if (note.trim().isEmpty) return false;
-    await ref.read(alertRepositoryProvider).close(alert.id, note: note);
+    if (!await ref.guard(() => _repo.close(alert.id, note: note))) return false;
     _notify(BannerKind.success, '已关闭「${alert.title}」');
     return true;
   }
@@ -203,13 +206,13 @@ class AlertActions {
     if (note != null) await close(note);
   }
 
-  Future<void> reopen() => ref.read(alertRepositoryProvider).reopen(alert.id);
+  Future<void> reopen() => ref.guard(() => _repo.reopen(alert.id));
 
   Future<void> toggleSilence() {
     final now = DateTime.now();
-    return ref
-        .read(alertRepositoryProvider)
-        .silence(alert.id, alert.silencedAt(now) ? null : silenceFor);
+    return ref.guard(
+      () => _repo.silence(alert.id, alert.silencedAt(now) ? null : silenceFor),
+    );
   }
 
   Future<void> remoteDown() async {
@@ -223,7 +226,7 @@ class AlertActions {
       destructive: true,
     );
     if (!ok) return;
-    await ref.read(alertRepositoryProvider).remoteDown(alert.id);
+    if (!await ref.guard(() => _repo.remoteDown(alert.id))) return;
     _notify(BannerKind.emergency, '$name 已远程趴下');
   }
 
@@ -235,10 +238,14 @@ class AlertActions {
     final id = alert.recordingId;
     if (id == null) return;
     // 告警页没有订阅录制列表（未订阅的 provider 不会产出数据），直接从仓库取一次。
-    final all = await ref
-        .read(recordingRepositoryProvider)
-        .watchRecordings()
-        .first;
+    var all = const <Recording>[];
+    final ok = await ref.guard(
+      () async => all = await ref
+          .read(recordingRepositoryProvider)
+          .watchRecordings()
+          .first,
+    );
+    if (!ok) return;
     if (!context.mounted) return;
     final r = all.where((r) => r.id == id).firstOrNull;
     // 触发点：录制里的告警事件（严重优先，其次警告）。

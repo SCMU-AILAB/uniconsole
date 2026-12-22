@@ -274,6 +274,7 @@ abstract final class MockData {
   // Bravo 空闲，二者可在页面上勾选加入。
   static final sessions = [
     FleetSession(
+      clockSkew: const Duration(milliseconds: 3),
       id: 's12',
       number: 12,
       title: '展厅迎宾',

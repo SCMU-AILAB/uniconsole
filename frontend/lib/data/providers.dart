@@ -2,8 +2,15 @@ import 'dart:collection';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'api/live_agent_repository.dart';
+import 'api/live_alert_repository.dart';
 import 'api/live_auth_repository.dart';
+import 'api/live_fleet_repository.dart';
+import 'api/live_maintenance_repository.dart';
 import 'api/live_member_repository.dart';
+import 'api/live_mission_repository.dart';
+import 'api/live_preferences_repository.dart';
+import 'api/live_recording_repository.dart';
 import 'api/live_robot_repository.dart';
 import 'api/live_safety_repository.dart';
 import 'mock/mock_repositories.dart';
@@ -22,12 +29,16 @@ final mockWorldProvider = Provider<MockWorld>((ref) {
 final deviceRepositoryProvider = Provider<DeviceRepository>(
   (ref) => ref.watch(liveRobotProvider) ?? ref.watch(mockWorldProvider).devices,
 );
-final alertRepositoryProvider = Provider<AlertRepository>(
-  (ref) => ref.watch(mockWorldProvider).alerts,
-);
-final fleetRepositoryProvider = Provider<FleetRepository>(
-  (ref) => ref.watch(mockWorldProvider).sessions,
-);
+final alertRepositoryProvider = Provider<AlertRepository>((ref) {
+  final live = ref.watch(liveRobotProvider);
+  if (live == null) return ref.watch(mockWorldProvider).alerts;
+  return LiveAlertRepository(live);
+});
+final fleetRepositoryProvider = Provider<FleetRepository>((ref) {
+  final live = ref.watch(liveRobotProvider);
+  if (live == null) return ref.watch(mockWorldProvider).sessions;
+  return LiveFleetRepository(live);
+});
 final leaseRepositoryProvider = Provider<LeaseRepository>(
   (ref) => ref.watch(liveRobotProvider) ?? ref.watch(mockWorldProvider).leases,
 );
@@ -58,24 +69,40 @@ final safetyRepositoryProvider = Provider<SafetyRepository>((ref) {
       ? ref.watch(mockWorldProvider).safety
       : LiveSafetyRepository(live);
 });
-final missionRepositoryProvider = Provider<MissionRepository>(
-  (ref) => ref.watch(mockWorldProvider).missions,
-);
-final recordingRepositoryProvider = Provider<RecordingRepository>(
-  (ref) => ref.watch(mockWorldProvider).recordings,
-);
-final maintenanceRepositoryProvider = Provider<MaintenanceRepository>(
-  (ref) => ref.watch(mockWorldProvider).maintenance,
-);
-final agentRepositoryProvider = Provider<AgentRepository>(
-  (ref) => ref.watch(mockWorldProvider).agent,
-);
-final intercomRepositoryProvider = Provider<IntercomRepository>(
-  (ref) => ref.watch(mockWorldProvider).intercom,
-);
-final preferencesRepositoryProvider = Provider<PreferencesRepository>(
-  (ref) => ref.watch(mockWorldProvider).preferences,
-);
+final missionRepositoryProvider = Provider<MissionRepository>((ref) {
+  final live = ref.watch(liveRobotProvider);
+  if (live == null) return ref.watch(mockWorldProvider).missions;
+  return LiveMissionRepository(live);
+});
+final recordingRepositoryProvider = Provider<RecordingRepository>((ref) {
+  final live = ref.watch(liveRobotProvider);
+  if (live == null) return ref.watch(mockWorldProvider).recordings;
+  return LiveRecordingRepository(live);
+});
+final maintenanceRepositoryProvider = Provider<MaintenanceRepository>((ref) {
+  final live = ref.watch(liveRobotProvider);
+  if (live == null) return ref.watch(mockWorldProvider).maintenance;
+  return LiveMaintenanceRepository(live);
+});
+final agentRepositoryProvider = Provider<AgentRepository>((ref) {
+  final live = ref.watch(liveRobotProvider);
+  if (live == null) return ref.watch(mockWorldProvider).agent;
+  return const UnavailableAgentRepository();
+});
+final intercomRepositoryProvider = Provider<IntercomRepository>((ref) {
+  final live = ref.watch(liveRobotProvider);
+  if (live == null) return ref.watch(mockWorldProvider).intercom;
+  final repo = LiveIntercomRepository(live);
+  ref.onDispose(repo.dispose);
+  return repo;
+});
+final preferencesRepositoryProvider = Provider<PreferencesRepository>((ref) {
+  final live = ref.watch(liveRobotProvider);
+  if (live == null) return ref.watch(mockWorldProvider).preferences;
+  final repo = LivePreferencesRepository(live);
+  ref.onDispose(repo.dispose);
+  return repo;
+});
 
 /// 真实登录会话的设备链路；切换账号时关闭旧连接。
 final liveRobotProvider = Provider<LiveRobotRepository?>((ref) {
@@ -84,7 +111,8 @@ final liveRobotProvider = Provider<LiveRobotRepository?>((ref) {
     authSessionProvider.select((s) => (s.value ?? auth.session)?.token),
   );
   if (auth is! LiveAuthRepository || auth.api == null) return null;
-  final repo = LiveRobotRepository(auth.api!);
+  // 权限变化或会话失效时服务端以 4001 断开：重新读取当前成员，已失效则回到登录页。
+  final repo = LiveRobotRepository(auth.api!, onAccessChanged: auth.refresh);
   ref.onDispose(repo.dispose);
   return repo;
 });
@@ -92,6 +120,11 @@ final controlConnectionProvider = StreamProvider<bool>((ref) {
   final live = ref.watch(liveRobotProvider);
   return live?.watchConnection() ?? Stream.value(true);
 });
+
+/// 服务端发给本人的提示。
+final serverNoticesProvider = StreamProvider<({bool warning, String text})>(
+  (ref) => ref.watch(liveRobotProvider)?.watchNotices() ?? const Stream.empty(),
+);
 
 // ---- 数据流 ----
 
@@ -196,6 +229,11 @@ final intercomStateProvider = StreamProvider<IntercomState>(
 );
 final preferencesStreamProvider = StreamProvider<Preferences>(
   (ref) => ref.watch(preferencesRepositoryProvider).watchPreferences(),
+);
+
+/// 当前是演示数据（没有登录真实服务器）。
+final demoProvider = Provider<bool>(
+  (ref) => ref.watch(liveRobotProvider) == null,
 );
 
 /// 当前偏好；加载前用默认值，界面不必处理加载态。
@@ -311,6 +349,22 @@ final estopProvider = StreamProvider.autoDispose.family<bool, String>(
   (ref, id) => ref.watch(controlRepositoryProvider).watchEstop(id),
 );
 
+/// 设备在线但已超过 2 秒没有收到遥测：画面上的速度、姿态、电量都是旧的。
+final telemetryStaleProvider = StreamProvider.autoDispose.family<bool, String>((
+  ref,
+  id,
+) async* {
+  var last = DateTime.now();
+  ref.listen(telemetryProvider(id), (_, next) {
+    if (next.hasValue) last = DateTime.now();
+  });
+  yield false;
+  yield* Stream.periodic(
+    const Duration(seconds: 1),
+    (_) => DateTime.now().difference(last) > const Duration(seconds: 2),
+  ).distinct();
+});
+
 /// 设备当前的租约（无人控制时为 null）。
 final leaseProvider = Provider.family<Lease?, String>(
   (ref, id) => ref
@@ -346,6 +400,12 @@ final alertProvider = Provider.family<Alert?, String>(
   (ref, id) =>
       ref.watch(alertsProvider).value?.where((a) => a.id == id).firstOrNull,
 );
+
+/// 告警处理时间线。
+final alertTimelineProvider = StreamProvider.autoDispose
+    .family<List<AlertEvent>, String>(
+      (ref, id) => ref.watch(alertRepositoryProvider).watchTimeline(id),
+    );
 
 /// 告警曲线（触发前 30 分钟）。
 final alertHistoryProvider = FutureProvider.autoDispose
@@ -433,14 +493,10 @@ final canOperateSessionProvider = Provider.family<bool, String>((ref, id) {
   return s.initiatorId == me.id || me.role == MemberRole.admin;
 });
 
-/// 当前用户能否解除全局急停（安全策略「急停解除需管理者确认」）。
+/// 当前用户能否解除全局急停：总是需要管理者（与服务端一致）。
 final canReleaseGlobalEstopProvider = Provider<bool>((ref) {
-  final me = ref.watch(currentUserProvider).value;
-  final policies = ref.watch(safetyProvider).value?.policies;
-  if (me == null || policies == null) return false;
-  return !policies.releaseNeedsManager ||
-      me.role == MemberRole.admin ||
-      me.role == MemberRole.owner;
+  final role = ref.watch(currentUserProvider).value?.role;
+  return role == MemberRole.admin || role == MemberRole.owner;
 });
 
 /// 导航上的计数与统计，全部从同一数据源计算（HANDOFF.md §8.5）。
@@ -488,24 +544,6 @@ class FleetSummary {
   int get offline => total - online;
 }
 
-// 总览徽标也读取服务器，避免把演示联调会话和告警带入实机页面。
-final liveSummaryCountsProvider = StreamProvider<(int, int, int)>((ref) {
-  final live = ref.watch(liveRobotProvider);
-  if (live == null) return const Stream.empty();
-  return live.poll(() async {
-    final results = await Future.wait([
-      live.api.get('/alerts'),
-      live.api.get('/fleet-sessions'),
-    ]);
-    final alerts = jsonRows(results[0]);
-    return (
-      alerts.where((a) => a['state'] == 'open').length,
-      alerts.where((a) => a['state'] != 'closed').length,
-      jsonRows(results[1]).length,
-    );
-  }, events: {'alert', 'changed'});
-});
-
 final fleetSummaryProvider = Provider<FleetSummary>((ref) {
   final devices = ref.watch(devicesProvider).value ?? const [];
   final alerts = ref.watch(alertsProvider).value ?? const [];
@@ -513,8 +551,6 @@ final fleetSummaryProvider = Provider<FleetSummary>((ref) {
   final leases = ref.watch(leasesProvider).value ?? const [];
   final zones = ref.watch(zonesProvider).value ?? const [];
   final safety = ref.watch(safetyProvider).value;
-  final live = ref.watch(liveRobotProvider) != null;
-  final counts = live ? ref.watch(liveSummaryCountsProvider).value : null;
   final groups = <String, int>{};
   for (final d in devices) {
     if (d.groupId.isEmpty) continue;
@@ -524,13 +560,9 @@ final fleetSummaryProvider = Provider<FleetSummary>((ref) {
     total: devices.length,
     online: devices.where((d) => d.status.isOnline).length,
     alertDevices: devices.where((d) => d.status == DeviceStatus.alert).toList(),
-    openAlerts: live
-        ? (counts?.$1 ?? 0)
-        : alerts.where((a) => a.state == AlertState.open).length,
-    activeAlerts: live
-        ? (counts?.$2 ?? 0)
-        : alerts.where((a) => a.state != AlertState.closed).length,
-    fleetSessions: live ? (counts?.$3 ?? 0) : sessions.length,
+    openAlerts: alerts.where((a) => a.state == AlertState.open).length,
+    activeAlerts: alerts.where((a) => a.state != AlertState.closed).length,
+    fleetSessions: sessions.length,
     controlSessions: leases
         .where((l) => l.holderKind != LeaseHolderKind.task)
         .map(

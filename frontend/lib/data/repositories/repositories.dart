@@ -11,6 +11,9 @@ abstract interface class DeviceRepository {
 
   Stream<List<DeviceGroup>> watchGroups();
 
+  /// `POST /devices`（平台管理员），返回只显示一次的机器人接入令牌。
+  Future<String> addDevice(DeviceDraft draft);
+
   /// 设备最近事件（WS `robot_event`、状态变化、控制权变化），新的在前。
   Stream<List<DeviceEvent>> watchEvents(String deviceId);
 }
@@ -45,13 +48,20 @@ abstract interface class ControlRepository {
   /// 单机急停状态（WS `estop` 事件）。
   Stream<bool> watchEstop(String deviceId);
 
-  /// `POST /devices/{id}/estop {active}`。
-  Future<void> setEstop(String deviceId, {required bool active});
+  /// `POST /devices/{id}/estop {active}`；触发时优先走已建立的实时连接。
+  /// 返回机器人是否确认；完全没有发出去时抛异常。
+  Future<EstopResult> setEstop(String deviceId, {required bool active});
+
+  /// 服务端拒绝了某台设备的实时移动指令（失去控制权、急停…），输入端应清空按键。
+  Stream<String> watchMoveRejected();
 }
 
 abstract interface class AlertRepository {
   /// `GET /alerts`，之后由 WS `alert` 增量更新。新的在前。
   Stream<List<Alert>> watchAlerts();
+
+  /// 处理时间线（`GET /alerts/{id}` 的 `events`）。
+  Stream<List<AlertEvent>> watchTimeline(String alertId);
 
   /// 触发前 30 分钟的指标曲线（`GET /devices/{id}/telemetry?from=&to=`）。
   Future<AlertHistory> history(String alertId);
@@ -100,6 +110,12 @@ abstract interface class AlertRepository {
 }
 
 abstract interface class MissionRepository {
+  /// 能否重新建图（需要机器人端 SLAM）。
+  bool get canRemap;
+
+  /// 只有带技能的到达动作会真正执行，其余仅作记录。
+  bool get executesOnlySkills;
+
   /// 建好的地图（Missions.dc.html 顶部地图切换）。
   Stream<List<SiteMap>> watchMaps();
 
@@ -115,6 +131,13 @@ abstract interface class MissionRepository {
   /// `PATCH /missions/{id} {state}`。
   Future<void> setState(String missionId, MissionState state);
 
+  /// `PATCH /missions/{id} {assignee, schedule}`。
+  Future<void> configure(
+    String missionId, {
+    MissionAssignee? assignee,
+    String? schedule,
+  });
+
   /// `PATCH /missions/{id} {waypoints}`：替换点位列表。
   Future<void> setWaypoints(String missionId, List<Waypoint> waypoints);
 
@@ -126,6 +149,9 @@ abstract interface class MissionRepository {
 }
 
 abstract interface class RecordingRepository {
+  /// 支持的导出格式。
+  List<ExportFormat> get exportFormats;
+
   /// 录制库，新的在前。
   Stream<List<Recording>> watchRecordings();
 
@@ -134,17 +160,28 @@ abstract interface class RecordingRepository {
   /// 回放用的曲线与轨迹。
   Future<RecordingSamples> samples(String recordingId);
 
+  /// `POST /recordings`：把一段时间标记为录制（遥测 + 指令），返回新 id。
+  Future<String> create({
+    required String name,
+    required List<String> deviceIds,
+    required DateTime start,
+    required DateTime end,
+  });
+
   /// 剪辑片段：截取 [from]–[to] 另存为新录制，返回新 id。
   Future<String> clip(String recordingId, Duration from, Duration to);
 
-  /// 导出，返回文件名。
-  Future<String> export(String recordingId, ExportFormat format);
+  /// 导出为文件。
+  Future<ExportedFile> export(String recordingId, ExportFormat format);
 
   /// 带时间点的分享链接。
   String shareLink(String recordingId, Duration at);
 }
 
 abstract interface class MaintenanceRepository {
+  /// 能否远程升级、回滚、重启和打开终端（需要机器人端支持）。
+  bool get remoteOps;
+
   Stream<List<FirmwareStatus>> watchFirmware();
 
   Stream<FirmwareRelease> watchRelease();
@@ -170,14 +207,17 @@ abstract interface class MaintenanceRepository {
 
   Future<void> setWindow(MaintenanceWindow window);
 
-  /// 导出诊断包，返回文件名。
-  Future<String> exportDiagnostics(List<String> deviceIds);
+  /// 导出诊断包。
+  Future<ExportedFile> exportDiagnostics(List<String> deviceIds);
 
   /// 远程终端（二次验证后；所有命令写入审计日志）。
   Future<List<TerminalLine>> run(String deviceId, String command);
 }
 
 abstract interface class FleetRepository {
+  /// 是否支持跟随领队、保持队形前进（需要机器人互相定位）。
+  bool get supportsFormationMotion;
+
   /// 正在进行的联调会话（`GET /fleet-sessions`）。
   Stream<List<FleetSession>> watchSessions();
 
@@ -196,6 +236,9 @@ abstract interface class FleetRepository {
   });
 
   Future<void> setFormation(String sessionId, Formation formation);
+
+  /// 全局急停解除后恢复会话（`PATCH {paused: false}`）。
+  Future<void> resume(String sessionId);
 
   /// `POST /fleet-sessions/{id}/commands`：发给会话中的全部设备，返回各设备回执。
   Future<FleetReceipt> send(
@@ -242,8 +285,8 @@ abstract interface class SafetyRepository {
   /// `GET /safety`，之后由 WS `estop`（device_id 为 null）更新。
   Stream<SafetyState> watchSafety();
 
-  /// `POST /safety/estop {active}`：任何人可触发；按策略解除需管理者。
-  Future<void> setGlobalEstop({required bool active});
+  /// `POST /safety/estop {active}`：任何人可触发；解除需要管理者。
+  Future<EstopResult> setGlobalEstop({required bool active});
 
   /// `PATCH /safety/policies`。
   Future<void> updatePolicies(SafetyPolicies policies);
@@ -366,6 +409,9 @@ class MemberException implements Exception {
 /// 智能体（Agent.dc.html）。服务端接口尚未定义，先按界面需要抽象：
 /// 用户发送自然语言 → 智能体回复文字或执行计划；计划需确认后才执行（HANDOFF §8.3）。
 abstract interface class AgentRepository {
+  /// 智能体不可用时的说明；可用时为 null。
+  String? get unavailable;
+
   /// 当前对话。
   Stream<Conversation> watchConversation();
 
@@ -404,18 +450,29 @@ abstract interface class IntercomRepository {
   Future<void> stopTalking();
   Future<void> setListening(bool listening);
 
-  /// 播报到当前对象，返回实际播放的设备数。
-  Future<int> broadcast(String text);
+  /// 播报到当前对象。
+  Future<BroadcastResult> broadcast(String text);
 }
 
 /// 账户偏好与客户端信息（设置页）。
 abstract interface class PreferencesRepository {
+  /// 是否接入了实体手柄。
+  bool get supportsGamepad;
+
   Stream<Preferences> watchPreferences();
   Future<void> update(Preferences Function(Preferences) change);
+
+  /// 开启二次验证：先取密钥添加到验证器 App，再用一个验证码确认。
+  Future<TwoFactorSetup> beginTwoFactor();
+  Future<void> confirmTwoFactor(String code);
+  Future<void> disableTwoFactor(String code);
 
   Stream<GamepadInfo?> watchGamepad();
   Stream<List<SignedInClient>> watchClients();
   Future<void> signOut(String clientId);
   Stream<List<ApiToken>> watchTokens();
+
+  /// 新建 API 令牌，返回令牌本身（只有这一次机会看到）。
+  Future<String> createToken(String name);
   Future<void> revokeToken(String id);
 }

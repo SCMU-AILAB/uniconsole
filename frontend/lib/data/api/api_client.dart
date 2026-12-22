@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform, SocketException;
+import 'dart:io' show File, Platform, SocketException;
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -35,20 +35,44 @@ String deviceName() {
   }
 }
 
+final _ipv4 = RegExp(r'^\d{1,3}(\.\d{1,3}){3}$');
+
+/// 本机或内网地址：不经过公网。
+bool _isLocal(String host) {
+  if (host == 'localhost' || host.endsWith('.local') || host == '::1') {
+    return true;
+  }
+  if (!_ipv4.hasMatch(host)) return false;
+  final p = host.split('.').map(int.parse).toList();
+  return p[0] == 10 ||
+      p[0] == 127 ||
+      (p[0] == 192 && p[1] == 168) ||
+      (p[0] == 172 && p[1] >= 16 && p[1] <= 31) ||
+      (p[0] == 169 && p[1] == 254) ||
+      // 运营商级 NAT 段，Tailscale 等组网工具也用它（流量本身已加密）。
+      (p[0] == 100 && p[1] >= 64 && p[1] <= 127);
+}
+
+/// 这个地址会不会在公网上明文传输密码。
+bool plaintextOverInternet(String input) {
+  final uri = apiBase(input);
+  return uri != null && uri.scheme == 'http' && !_isLocal(uri.host);
+}
+
 /// 把登录页填写的服务器地址规范成 API 根地址（`…/api/v1`）。
 ///
-/// 没写协议时：localhost、IP、`.local` 用 http（局域网部署），其余用 https。
+/// 没写协议时：本机、内网地址、`.local` 以及带端口的公网 IP 用 http，其余用 https。
 /// 地址无效时返回 null。
 Uri? apiBase(String input) {
   var s = input.trim();
   if (s.isEmpty) return null;
   if (!s.contains('://')) {
     final host = s.split(RegExp('[:/]')).first.toLowerCase();
-    final local =
-        host == 'localhost' ||
-        host.endsWith('.local') ||
-        RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(host);
-    s = '${local ? 'http' : 'https'}://$s';
+    // 公网 IP 带端口的是还没有启用 HTTPS 的旧部署，登录页会给出明文警告。
+    final plain =
+        _isLocal(host) ||
+        (_ipv4.hasMatch(host) && RegExp(r'^[^/]+:\d+').hasMatch(s));
+    s = '${plain ? 'http' : 'https'}://$s';
   }
   final uri = Uri.tryParse(s);
   if (uri == null ||
@@ -119,9 +143,13 @@ class ApiClient {
   Future<Object?> get(String path, {Map<String, String>? query}) =>
       _send(() => _client.get(_uri(path, query), headers: _headers));
 
-  Future<Object?> post(String path, [Object? body]) => _send(
+  Future<Object?> post(
+    String path, [
+    Object? body,
+    Map<String, String>? query,
+  ]) => _send(
     () => _client.post(
-      _uri(path),
+      _uri(path, query),
       headers: _headers,
       body: body == null ? null : jsonEncode(body),
     ),
@@ -137,6 +165,32 @@ class ApiClient {
 
   Future<Object?> delete(String path, {Map<String, String>? query}) =>
       _send(() => _client.delete(_uri(path, query), headers: _headers));
+
+  /// 把签名下载链接的内容写到 [file]；失败时不留下残缺文件。
+  Future<void> download(Uri uri, File file) async {
+    final part = File('${file.path}.part');
+    try {
+      final res = await _client.send(http.Request('GET', uri)).timeout(timeout);
+      if (res.statusCode != 200) {
+        throw ApiException(
+          res.statusCode,
+          'download_failed',
+          '下载失败（HTTP ${res.statusCode}），请重新导出',
+        );
+      }
+      await res.stream
+          .timeout(const Duration(seconds: 30))
+          .cast<List<int>>()
+          .pipe(part.openWrite());
+      await part.rename(file.path);
+    } on TimeoutException {
+      throw const ApiException(0, 'network', '下载超时，请检查网络后重试');
+    } on http.ClientException {
+      throw const ApiException(0, 'network', '下载中断，请检查网络后重试');
+    } finally {
+      if (await part.exists()) await part.delete();
+    }
+  }
 
   Future<Object?> _send(Future<http.Response> Function() request) async {
     final http.Response res;

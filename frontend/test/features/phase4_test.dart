@@ -57,7 +57,7 @@ void main() {
       await close(tester);
     });
 
-    testWidgets('空格 = 全体急停：运动指令禁用；再按解除', (tester) async {
+    testWidgets('空格 = 全体急停：运动指令禁用；再按空格不会解除，解除要点按钮确认', (tester) async {
       final container = await open(tester, location: Routes.fleet('s12'));
       await tester.sendKeyEvent(LogicalKeyboardKey.space);
       await settle(tester);
@@ -77,6 +77,11 @@ void main() {
         isNull,
       );
       await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await settle(tester);
+      expect(container.read(estopProvider('robot-07')).value, isTrue);
+      await tester.tap(find.widgetWithText(EmergencyStopButton, '解除急停'));
+      await settle(tester);
+      await tester.tap(find.widgetWithText(PrimaryButton, '解除急停'));
       await settle(tester);
       expect(container.read(estopProvider('robot-07')).value, isFalse);
       expect(stand().onPressed, isNotNull);
@@ -180,7 +185,7 @@ void main() {
       await tester.tap(find.widgetWithText(EmergencyStopButton, '全局急停'));
       await settle(tester);
       expect(find.text('全局急停已触发'), findsOneWidget);
-      expect(find.textContaining('6 台在线设备已进入阻尼模式'), findsOneWidget);
+      expect(find.textContaining('已向 6 台在线设备下发急停'), findsOneWidget);
       bool estop(String id) =>
           container.read(mockWorldProvider).fleet.robot(id)!.estop;
       expect(estop('robot-01'), isTrue);

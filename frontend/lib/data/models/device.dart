@@ -137,3 +137,19 @@ class Device {
     skillControls: skillControls,
   );
 }
+
+/// 注册设备所需的信息（`POST /devices`）。
+@immutable
+class DeviceDraft {
+  const DeviceDraft({
+    required this.id,
+    required this.name,
+    required this.model,
+    required this.kind,
+  });
+
+  final String id;
+  final String name;
+  final String model;
+  final DeviceKind kind;
+}

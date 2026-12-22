@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 import '../../app/destinations.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
+import '../../data/api/api_client.dart' show plaintextOverInternet;
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
 import 'auth_widgets.dart';
@@ -117,6 +118,12 @@ class _LoginPageState extends ConsumerState<LoginPage> {
             _error = e.message;
             if (e.retryAfter case final d?) _lock(d);
         }
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = '登录失败，请检查服务器地址后重试';
       });
     }
   }
@@ -248,6 +255,18 @@ class _LoginPageState extends ConsumerState<LoginPage> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: fields,
               ),
+            ),
+            ListenableBuilder(
+              listenable: _server,
+              builder: (context, _) => plaintextOverInternet(_server.text)
+                  ? const Padding(
+                      padding: EdgeInsets.only(top: AppSpacing.x4),
+                      child: AppBanner(
+                        kind: BannerKind.warning,
+                        message: '这个地址没有加密，密码和控制指令可能被中途窃听或篡改。请改用 https 地址。',
+                      ),
+                    )
+                  : const SizedBox.shrink(),
             ),
             if (_error != null) ...[
               const SizedBox(height: AppSpacing.x4),

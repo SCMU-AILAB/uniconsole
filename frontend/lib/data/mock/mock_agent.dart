@@ -13,6 +13,9 @@ import 'mock_store.dart';
 class MockAgentRepository implements AgentRepository {
   MockAgentRepository({required this.world});
 
+  @override
+  String? get unavailable => null;
+
   final MockWorld world;
 
   late final _conv = MockStore<Conversation>(_seedConversation());
@@ -855,16 +858,18 @@ class MockIntercomRepository implements IntercomRepository {
   bool _online(String id) => world.devices.device(id)?.status.isOnline ?? false;
 
   @override
-  Future<int> broadcast(String text) async {
+  Future<BroadcastResult> broadcast(String text) async {
     final t = _target;
     final msg = text.trim();
-    if (t == null || msg.isEmpty) return 0;
+    if (t == null || msg.isEmpty) {
+      return const BroadcastResult(played: 0, total: 0);
+    }
     var n = 0;
     for (final id in t.deviceIds) {
       if (!_online(id)) continue;
       n++;
       world.devices.addEvent(id, '${world.me.name} 播报：「$msg」', EventTone.info);
     }
-    return n;
+    return BroadcastResult(played: n, total: t.deviceIds.length);
   }
 }

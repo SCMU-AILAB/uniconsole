@@ -69,6 +69,26 @@ void main() {
       expect(apiBase(''), isNull);
       expect(apiBase('ftp://x'), isNull);
     });
+
+    test('公网明文地址要警告，内网和 https 不警告', () {
+      expect('${apiBase('8.8.8.8')}', 'https://8.8.8.8/api/v1');
+      expect('${apiBase('8.8.8.8:8800')}', 'http://8.8.8.8:8800/api/v1');
+      expect(plaintextOverInternet('8.8.8.8:8800'), isTrue);
+      expect(plaintextOverInternet('http://example.com'), isTrue);
+      for (final ok in [
+        '',
+        '8.8.8.8',
+        'example.com',
+        'localhost:8080',
+        '192.168.1.5:8080',
+        '10.0.0.2',
+        '172.20.0.3',
+        'robot.local',
+      ]) {
+        expect(plaintextOverInternet(ok), isFalse, reason: ok);
+      }
+      expect(plaintextOverInternet('172.32.0.3:80'), isTrue);
+    });
   });
 
   group('登录', () {

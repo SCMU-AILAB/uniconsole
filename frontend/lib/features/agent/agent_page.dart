@@ -7,6 +7,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import '../alerts/alert_widgets.dart' show alertTime;
 import 'agent_widgets.dart';
 import 'intercom_widgets.dart';
@@ -51,7 +52,7 @@ class _AgentPageState extends ConsumerState<AgentPage> {
     if (t.isEmpty) return;
     if (text == null) _input.clear();
     setState(() {});
-    await ref.read(agentRepositoryProvider).send(t);
+    await ref.guard(() => ref.read(agentRepositoryProvider).send(t));
   }
 
   void _edit(String prompt) {
@@ -72,9 +73,10 @@ class _AgentPageState extends ConsumerState<AgentPage> {
     );
     if (picked == null) return;
     final repo = ref.read(agentRepositoryProvider);
-    picked == ''
-        ? await repo.newConversation()
-        : await repo.openConversation(picked);
+    await ref.guard(
+      () =>
+          picked == '' ? repo.newConversation() : repo.openConversation(picked),
+    );
   }
 
   @override
@@ -223,6 +225,7 @@ class _AgentPageState extends ConsumerState<AgentPage> {
       ),
     );
 
+    final unavailable = ref.watch(agentRepositoryProvider).unavailable;
     final chat = Semantics(
       container: true,
       label: '智能体对话',
@@ -264,11 +267,13 @@ class _AgentPageState extends ConsumerState<AgentPage> {
       title: '智能体与对讲',
       subtitle: '用自然语言调度设备 · 涉及运动的计划需要你确认后才执行',
       actions: [
-        SecondaryButton(label: '历史对话', onPressed: _history),
-        SecondaryButton(
-          label: '技能与权限',
-          onPressed: () => showSkillsDialog(context),
-        ),
+        if (unavailable == null) ...[
+          SecondaryButton(label: '历史对话', onPressed: _history),
+          SecondaryButton(
+            label: '技能与权限',
+            onPressed: () => showSkillsDialog(context),
+          ),
+        ],
       ],
       gap: AppSpacing.x4,
       children: [
@@ -279,15 +284,19 @@ class _AgentPageState extends ConsumerState<AgentPage> {
             FlexColumns(
               mainMin: 540,
               trailingWidth: 320,
-              main: chat,
-              trailing: const Column(
+              main: unavailable == null
+                  ? chat
+                  : EmptyState(title: '智能体', message: unavailable),
+              trailing: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  IntercomCard(),
-                  SizedBox(height: AppSpacing.x3),
-                  TtsCard(),
-                  SizedBox(height: AppSpacing.x3),
-                  SkillsCard(),
+                  const IntercomCard(),
+                  const SizedBox(height: AppSpacing.x3),
+                  const TtsCard(),
+                  if (unavailable == null) ...[
+                    const SizedBox(height: AppSpacing.x3),
+                    const SkillsCard(),
+                  ],
                 ],
               ),
             ),
@@ -418,8 +427,16 @@ class _AgentPageState extends ConsumerState<AgentPage> {
             ),
           ),
           if (ui.mode == AgentMode.agent) ...[
-            Expanded(child: _messages(mobile: true)),
-            composer,
+            if (ref.watch(agentRepositoryProvider).unavailable case final why?)
+              Expanded(
+                child: Center(
+                  child: EmptyState(title: '智能体', message: why),
+                ),
+              )
+            else ...[
+              Expanded(child: _messages(mobile: true)),
+              composer,
+            ],
           ] else
             Expanded(child: _MobileTalk(bottom: insets.bottom)),
         ],
@@ -444,15 +461,7 @@ class _MobileTalkState extends ConsumerState<_MobileTalk> {
   Future<void> _broadcast(String text) async {
     setState(() => _preset = text);
     final target = currentTarget(ref);
-    final n = await ref.read(intercomRepositoryProvider).broadcast(text);
-    ref
-        .read(agentUiProvider.notifier)
-        .notify(
-          n == 0 ? BannerKind.warning : BannerKind.success,
-          n == 0
-              ? '${target?.label ?? '对象'} 没有在线设备，未播报'
-              : '已播报「$text」到 ${target?.label}（$n 台）',
-        );
+    await broadcastTo(ref, target, text);
   }
 
   @override
@@ -505,8 +514,13 @@ class _MobileTalkState extends ConsumerState<_MobileTalk> {
                 trailing: AppSwitch(
                   value: st?.listening ?? false,
                   semanticLabel: '监听机器人麦克风',
-                  onChanged: (v) =>
-                      ref.read(intercomRepositoryProvider).setListening(v),
+                  onChanged: st?.audioSupported ?? false
+                      ? (v) => ref.guard(
+                          () => ref
+                              .read(intercomRepositoryProvider)
+                              .setListening(v),
+                        )
+                      : null,
                 ),
               ),
             ],

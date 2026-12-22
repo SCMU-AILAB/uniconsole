@@ -119,7 +119,9 @@ class RecordingStorage {
   });
 
   final int usedBytes;
-  final int totalBytes;
+
+  /// 总容量；未知时为 null。
+  final int? totalBytes;
   final Duration retention;
 
   /// 自动录制规则，如「告警前后 60 秒」「所有联调会话」。
@@ -134,4 +136,14 @@ enum ExportFormat {
 
   final String label;
   final String extension;
+}
+
+/// 导出的结果：已保存到本机 [path]，或一个限时下载 [link]（手机）。
+@immutable
+class ExportedFile {
+  const ExportedFile(this.name, {this.path, this.link});
+
+  final String name;
+  final String? path;
+  final Uri? link;
 }

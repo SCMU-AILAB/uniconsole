@@ -10,6 +10,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import 'alert_rules.dart';
 import 'alert_widgets.dart';
 
@@ -440,9 +441,12 @@ class _AlertDetailCardState extends ConsumerState<AlertDetailCard> {
                 label: '添加到时间线',
                 onPressed: hasNote
                     ? () async {
-                        await ref
-                            .read(alertRepositoryProvider)
-                            .addNote(a.id, _note.text);
+                        final ok = await ref.guard(
+                          () => ref
+                              .read(alertRepositoryProvider)
+                              .addNote(a.id, _note.text),
+                        );
+                        if (!ok || !mounted) return;
                         _note.clear();
                         setState(() {});
                       }
@@ -470,7 +474,10 @@ class AlertTimeline extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        for (final (i, e) in alert.events.indexed) ...[
+        for (final (i, e)
+            in (ref.watch(alertTimelineProvider(alert.id)).value ??
+                    const <AlertEvent>[])
+                .indexed) ...[
           if (i > 0) const SizedBox(height: AppSpacing.x3),
           MergeSemantics(
             child: Row(

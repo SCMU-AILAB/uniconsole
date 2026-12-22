@@ -133,7 +133,7 @@ void main() {
 
     test('导出文件名与分享链接带时间点', () async {
       expect(
-        await world.recordings.export('r1', ExportFormat.mcap),
+        (await world.recordings.export('r1', ExportFormat.mcap)).name,
         endsWith('.mcap'),
       );
       expect(

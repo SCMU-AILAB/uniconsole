@@ -5,6 +5,8 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
+import '../devices/add_device.dart' show showSecret;
 import '../auth/sign_out.dart';
 import 'settings_widgets.dart';
 
@@ -402,6 +404,17 @@ class ControlSettings extends ConsumerWidget {
       ],
     );
 
+    if (!ref.watch(preferencesRepositoryProvider).supportsGamepad) {
+      return SettingsSection(
+        title: '手柄与摇杆',
+        children: [
+          const SettingsGroup(
+            children: [SettingsRow(label: '实体手柄', value: '尚未接入')],
+          ),
+          sticks,
+        ],
+      );
+    }
     return SettingsSection(title: '手柄', children: [status, bindings, sticks]);
   }
 
@@ -478,6 +491,19 @@ class NetworkSettings extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final p = ref.watch(preferencesProvider);
+    if (!ref.watch(demoProvider)) {
+      return const SettingsSection(
+        title: '视频与网络',
+        children: [
+          SettingsGroup(
+            children: [
+              SettingsRow(label: '画质', value: '由机器人决定'),
+              SettingsRow(label: '中继服务器', value: '无法直连时自动使用'),
+            ],
+          ),
+        ],
+      );
+    }
     return SettingsSection(
       title: '视频与网络',
       children: [
@@ -536,6 +562,7 @@ class NotifySettings extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final p = ref.watch(preferencesProvider);
+    final demo = ref.watch(demoProvider);
     Widget style(
       String label,
       NotifyStyle value,
@@ -544,8 +571,15 @@ class NotifySettings extends ConsumerWidget {
       label: label,
       trailing: ChoiceValue<NotifyStyle>(
         label: label,
-        value: value,
-        options: [for (final s in NotifyStyle.values) MenuOption(s, s.label)],
+        value: demo || value == NotifyStyle.off ? value : NotifyStyle.banner,
+        // 声音和系统通知还没有接入，真实环境只提供应用内横幅。
+        options: [
+          for (final s
+              in demo
+                  ? NotifyStyle.values
+                  : const [NotifyStyle.banner, NotifyStyle.off])
+            MenuOption(s, s.label),
+        ],
         onSelected: (v) => updatePrefs(ref, (p) => set(p, v)),
       ),
     );
@@ -564,25 +598,31 @@ class NotifySettings extends ConsumerWidget {
               p.notifyWarning,
               (p, v) => p.copyWith(notifyWarning: v),
             ),
-            style('控制权申请', p.notifyLease, (p, v) => p.copyWith(notifyLease: v)),
-            SettingsRow(
-              label: '每日巡检报告',
-              trailing: ChoiceValue<int?>(
+            if (demo)
+              style(
+                '控制权申请',
+                p.notifyLease,
+                (p, v) => p.copyWith(notifyLease: v),
+              ),
+            if (demo)
+              SettingsRow(
                 label: '每日巡检报告',
-                value: p.dailyReportHour,
-                options: [
-                  const MenuOption(null, '关闭'),
-                  for (final h in const [17, 18, 19, 20])
-                    MenuOption(h, '每天 $h:00'),
-                ],
-                onSelected: (v) => updatePrefs(
-                  ref,
-                  (p) => v == null
-                      ? p.copyWith(clearDailyReport: true)
-                      : p.copyWith(dailyReportHour: v),
+                trailing: ChoiceValue<int?>(
+                  label: '每日巡检报告',
+                  value: p.dailyReportHour,
+                  options: [
+                    const MenuOption(null, '关闭'),
+                    for (final h in const [17, 18, 19, 20])
+                      MenuOption(h, '每天 $h:00'),
+                  ],
+                  onSelected: (v) => updatePrefs(
+                    ref,
+                    (p) => v == null
+                        ? p.copyWith(clearDailyReport: true)
+                        : p.copyWith(dailyReportHour: v),
+                  ),
                 ),
               ),
-            ),
           ],
         ),
       ],
@@ -631,12 +671,13 @@ class AccountSettings extends ConsumerWidget {
             const SettingsRow(label: '登录方式', value: '账号与密码'),
             SettingsRow(
               label: '二次验证',
-              subtitle: '远程终端和强制收回需要',
+              subtitle: '登录时除密码外还要输入验证器 App 里的 6 位数字',
               trailing: AppSwitch(
                 value: p.twoFactor,
                 semanticLabel: '二次验证',
-                onChanged: (v) =>
-                    updatePrefs(ref, (p) => p.copyWith(twoFactor: v)),
+                onChanged: (v) => v
+                    ? _enableTwoFactor(context, ref)
+                    : _disableTwoFactor(context, ref),
               ),
             ),
             SettingsRow(
@@ -653,7 +694,7 @@ class AccountSettings extends ConsumerWidget {
               label: 'API 令牌',
               trailing: link(
                 '${tokens.length} 个 · 用于智能体与自动化',
-                () => _tokensDialog(context),
+                () => _tokensDialog(context, ref),
                 'API 令牌：${tokens.length} 个',
               ),
             ),
@@ -690,18 +731,95 @@ class AccountSettings extends ConsumerWidget {
                 ? null
                 : (
                     '退出登录',
-                    () => ref.read(preferencesRepositoryProvider).signOut(x.id),
+                    () => ref.guard(
+                      () =>
+                          ref.read(preferencesRepositoryProvider).signOut(x.id),
+                    ),
                   ),
           ),
       ],
     ),
   );
 
-  static Future<void> _tokensDialog(BuildContext context) =>
+  static Future<void> _enableTwoFactor(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    final repo = ref.read(preferencesRepositoryProvider);
+    TwoFactorSetup? setup;
+    if (!await ref.guard(() async => setup = await repo.beginTwoFactor()) ||
+        !context.mounted) {
+      return;
+    }
+    await showSecret(
+      context,
+      title: '添加到验证器 App',
+      message: '在验证器 App 中选择「手动输入密钥」，填入下面的密钥。完成后输入它显示的 6 位数字。',
+      secret: setup!.secret,
+    );
+    if (!context.mounted) return;
+    final code = await promptText(
+      context,
+      title: '确认验证码',
+      message: '输入验证器 App 当前显示的 6 位数字，确认后才会开启。',
+      hint: '6 位数字',
+      confirmLabel: '开启',
+    );
+    if (code == null) return;
+    await ref.guard(() => repo.confirmTwoFactor(code));
+  }
+
+  static Future<void> _disableTwoFactor(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    final code = await promptText(
+      context,
+      title: '关闭二次验证？',
+      message: '关闭后只凭密码就能登录。输入验证器 App 当前显示的 6 位数字。',
+      hint: '6 位数字',
+      confirmLabel: '关闭二次验证',
+      destructive: true,
+    );
+    if (code == null) return;
+    await ref.guard(
+      () => ref.read(preferencesRepositoryProvider).disableTwoFactor(code),
+    );
+  }
+
+  static Future<void> _createToken(BuildContext context, WidgetRef ref) async {
+    final name = await promptText(
+      context,
+      title: '新建 API 令牌',
+      message: '令牌拥有你账号的全部权限，只交给信任的程序。',
+      hint: '用途，如「巡检脚本」',
+      confirmLabel: '新建',
+    );
+    if (name == null) return;
+    String? token;
+    final ok = await ref.guard(
+      () async => token = await ref
+          .read(preferencesRepositoryProvider)
+          .createToken(name),
+    );
+    if (!ok || !context.mounted) return;
+    await showSecret(
+      context,
+      title: '「$name」已创建',
+      message: '令牌只显示这一次，请立即保存。',
+      secret: token!,
+    );
+  }
+
+  static Future<void> _tokensDialog(BuildContext context, WidgetRef ref) =>
       showAppDialog<void>(
         context: context,
-        builder: (context) => _ListDialog(
+        builder: (dialog) => _ListDialog(
           title: 'API 令牌',
+          onAdd: () {
+            Navigator.of(dialog).pop();
+            _createToken(context, ref);
+          },
           rows: (ref) => [
             for (final x in ref.watch(apiTokensProvider).value ?? const [])
               (
@@ -709,8 +827,11 @@ class AccountSettings extends ConsumerWidget {
                 x.detail,
                 (
                   '撤销',
-                  () =>
-                      ref.read(preferencesRepositoryProvider).revokeToken(x.id),
+                  () => ref.guard(
+                    () => ref
+                        .read(preferencesRepositoryProvider)
+                        .revokeToken(x.id),
+                  ),
                 ),
               ),
           ],
@@ -721,7 +842,9 @@ class AccountSettings extends ConsumerWidget {
 typedef _Row = (String, String, (String, VoidCallback)?);
 
 class _ListDialog extends ConsumerWidget {
-  const _ListDialog({required this.title, required this.rows});
+  const _ListDialog({required this.title, required this.rows, this.onAdd});
+
+  final VoidCallback? onAdd;
 
   final String title;
   final List<_Row> Function(WidgetRef ref) rows;
@@ -734,49 +857,58 @@ class _ListDialog extends ConsumerWidget {
     return AppAlert<void>(
       title: title,
       maxWidth: 420,
-      content: items.isEmpty
-          ? Text(
-              '没有了',
-              textAlign: TextAlign.center,
-              style: t.body.copyWith(color: c.secondaryLabel),
-            )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final (name, detail, action) in items)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      vertical: AppSpacing.x2,
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                name,
-                                style: t.cardTitle.copyWith(color: c.label),
-                              ),
-                              Text(
-                                detail,
-                                style: t.footnote.copyWith(
-                                  color: c.secondaryLabel,
-                                ),
-                              ),
-                            ],
-                          ),
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          items.isEmpty
+              ? Text(
+                  '还没有',
+                  textAlign: TextAlign.center,
+                  style: t.body.copyWith(color: c.secondaryLabel),
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final (name, detail, action) in items)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          vertical: AppSpacing.x2,
                         ),
-                        if (action != null)
-                          DestructiveButton(
-                            label: action.$1,
-                            onPressed: action.$2,
-                          ),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    name,
+                                    style: t.cardTitle.copyWith(color: c.label),
+                                  ),
+                                  Text(
+                                    detail,
+                                    style: t.footnote.copyWith(
+                                      color: c.secondaryLabel,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (action != null)
+                              DestructiveButton(
+                                label: action.$1,
+                                onPressed: action.$2,
+                              ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+          if (onAdd != null) ...[
+            const SizedBox(height: AppSpacing.x3),
+            SecondaryButton(label: '新建令牌', onPressed: onAdd),
+          ],
+        ],
+      ),
       actions: const [AlertAction<void>(label: '完成', value: null)],
     );
   }

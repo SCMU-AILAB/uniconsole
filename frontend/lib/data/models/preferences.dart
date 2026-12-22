@@ -192,3 +192,14 @@ class GamepadInfo {
   final String connection;
   final int? battery;
 }
+
+/// 开启二次验证时要添加到验证器 App 的密钥。
+@immutable
+class TwoFactorSetup {
+  const TwoFactorSetup({required this.secret, required this.url});
+
+  final String secret;
+
+  /// `otpauth://` 链接。
+  final String url;
+}

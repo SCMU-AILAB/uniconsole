@@ -12,6 +12,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import 'replay_widgets.dart';
 
 /// 录制与回放（Replay.dc.html）：录制库 + 四路同步视图 + 多轨时间轴。
@@ -137,9 +138,13 @@ class _ReplayPageState extends ConsumerState<ReplayPage>
       confirmLabel: '另存为片段',
     );
     if (!ok) return;
-    final id = await ref.read(recordingRepositoryProvider).clip(r.id, from, to);
-    if (!mounted) return;
-    _open(id);
+    String? id;
+    final done = await ref.guard(
+      () async =>
+          id = await ref.read(recordingRepositoryProvider).clip(r.id, from, to),
+    );
+    if (!done || !mounted) return;
+    _open(id!);
   }
 
   Future<void> _share(Recording r) async {
@@ -150,8 +155,11 @@ class _ReplayPageState extends ConsumerState<ReplayPage>
   }
 
   Future<void> _export(Recording r, ExportFormat f) async {
-    final name = await ref.read(recordingRepositoryProvider).export(r.id, f);
-    _notify(BannerKind.info, '正在导出 $name（${gb(r.sizeBytes)}），完成后在「下载」中查看');
+    await ref.guard(() async {
+      final file = await ref.read(recordingRepositoryProvider).export(r.id, f);
+      final text = await describeExport(file);
+      if (mounted) _notify(BannerKind.info, text);
+    });
   }
 
   @override
@@ -185,13 +193,14 @@ class _ReplayPageState extends ConsumerState<ReplayPage>
     }
 
     final pos = _at(r);
+    final formats = ref.watch(recordingRepositoryProvider).exportFormats;
     final exportMenu = AppMenu<ExportFormat>(
-      options: [
-        for (final f in ExportFormat.values) MenuOption(f, '导出 ${f.label}'),
-      ],
+      options: [for (final f in formats) MenuOption(f, '导出 ${f.label}')],
       onSelected: (f) => _export(r, f),
-      anchor: (context, toggle) =>
-          PrimaryButton(label: '导出 MCAP / rosbag', onPressed: toggle),
+      anchor: (context, toggle) => PrimaryButton(
+        label: '导出 ${formats.map((f) => f.label).join(' / ')}',
+        onPressed: toggle,
+      ),
     );
 
     final player = Column(
@@ -245,7 +254,7 @@ class _ReplayPageState extends ConsumerState<ReplayPage>
               options: [
                 const MenuOption(0, '剪辑片段'),
                 const MenuOption(1, '分享链接'),
-                for (final f in ExportFormat.values)
+                for (final f in formats)
                   MenuOption(2 + f.index, '导出 ${f.label}'),
               ],
               onSelected: (v) => switch (v) {

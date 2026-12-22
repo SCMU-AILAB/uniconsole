@@ -1,9 +1,9 @@
 import 'dart:ui';
-import 'dart:math' as math;
 
 import '../models/models.dart';
 import '../repositories/repositories.dart';
 import 'live_robot_repository.dart';
+import 'map_geometry.dart';
 
 class LiveSafetyRepository implements SafetyRepository {
   LiveSafetyRepository(this.robot);
@@ -18,11 +18,21 @@ class LiveSafetyRepository implements SafetyRepository {
       estopBy: j['estop_by'],
       estopAt: jsonTime(j['estop_at']),
       lastDrillAt: jsonTime(j['last_drill_at']),
+      ineffectivePolicies: {
+        ...(j['ineffective_policies'] as List? ?? const []).whereType<String>(),
+      },
+      zonesUnsupported: (j['zones_unsupported'] as List? ?? const [])
+          .whereType<String>()
+          .toList(),
       policies: SafetyPolicies(
         autoDock: p['auto_dock'],
         dockThreshold: number(p['dock_threshold']).round(),
         heartbeatTimeout: Duration(milliseconds: p['heartbeat_timeout_ms']),
-        lostLinkAction: LostLinkAction.values.byName(p['lost_link_action']),
+        lostLinkAction: enumOr(
+          LostLinkAction.values,
+          p['lost_link_action'],
+          LostLinkAction.stop,
+        ),
         leaseExpiryAction: p['lease_expiry_action'] == 'stop_only'
             ? LeaseExpiryAction.stopOnly
             : LeaseExpiryAction.stopRelease,
@@ -43,8 +53,13 @@ class LiveSafetyRepository implements SafetyRepository {
   }, events: {'estop', 'changed'});
 
   @override
-  Future<void> setGlobalEstop({required bool active}) async {
-    await robot.api.post('/safety/estop', {'active': active});
+  Future<EstopResult> setGlobalEstop({required bool active}) async {
+    Future<EstopResult> rest() async => estopResultFromJson(
+      jsonMap(await robot.api.post('/safety/estop', {'active': active})),
+    );
+    final r = active ? await robot.triggerEstop(null, rest) : await rest();
+    robot.notifyLocal('estop');
+    return r;
   }
 
   @override
@@ -91,57 +106,12 @@ class LiveSafetyRepository implements SafetyRepository {
     return maps.first;
   }
 
-  Offset _percent(Map<String, dynamic> m, List p) {
-    final origin = m['origin'] as List? ?? [0, 0];
-    return Offset(
-      (number(p[0]) - number(origin[0])) / number(m['width_m']) * 100,
-      100 - (number(p[1]) - number(origin[1])) / number(m['height_m']) * 100,
-    );
-  }
-
-  Rect _rect(Map<String, dynamic> m, List polygon) {
-    final pts = polygon.map((p) => _percent(m, p as List)).toList();
-    return Rect.fromLTRB(
-      pts.map((p) => p.dx).reduce(math.min),
-      pts.map((p) => p.dy).reduce(math.min),
-      pts.map((p) => p.dx).reduce(math.max),
-      pts.map((p) => p.dy).reduce(math.max),
-    );
-  }
-
-  List<List<double>> _polygon(Map<String, dynamic> m, Rect r) {
-    final origin = m['origin'] as List? ?? [0, 0];
-    return [
-      for (final p in [r.topLeft, r.topRight, r.bottomRight, r.bottomLeft])
-        [
-          number(origin[0]) + p.dx / 100 * number(m['width_m']),
-          number(origin[1]) + (1 - p.dy / 100) * number(m['height_m']),
-        ],
-    ];
-  }
-
   @override
-  Stream<SiteMap> watchMap() => robot.poll(() async {
-    final m = await _map();
-    return SiteMap(
-      id: m['id'],
-      name: m['name'],
-      shortName: m['short_name'],
-      widthMeters: number(m['width_m']),
-      heightMeters: number(m['height_m']),
-      resolutionCm: number(m['resolution_cm']).round(),
-      updatedAt: jsonTime(m['updated_at']),
-      areas: [
-        for (final a in jsonRows(m['areas'] ?? []))
-          MapArea(
-            _rect(m, a['polygon']),
-            label: a['label'],
-            outline: a['outline'] == true,
-          ),
-      ],
-      chargers: [for (final p in m['chargers'] as List? ?? []) _percent(m, p)],
-    );
-  }, events: {'changed'});
+  Stream<SiteMap> watchMap() => robot.poll(
+    () async => siteMapFromJson(await _map()),
+    events: {'changed'},
+  );
+
   @override
   Stream<List<Zone>> watchZones({String? mapId}) => robot.poll(() async {
     final m = await _map(mapId);
@@ -153,8 +123,8 @@ class LiveSafetyRepository implements SafetyRepository {
           id: z['id'],
           mapId: z['map_id'],
           name: z['name'],
-          type: ZoneType.values.byName(z['zone_type']),
-          rect: _rect(m, z['polygon']),
+          type: enumOr(ZoneType.values, z['zone_type'], ZoneType.ban),
+          rect: MapGeometry(m).bounds(z['polygon']),
           rule: z['rule'],
           scope: z['scope'],
           schedule: z['schedule'],
@@ -170,7 +140,8 @@ class LiveSafetyRepository implements SafetyRepository {
         'map_id': m['id'],
         'name': type.label,
         'zone_type': type.name,
-        'polygon': _polygon(m, rect ?? const Rect.fromLTWH(40, 40, 20, 20)),
+        'polygon': MapGeometry(m)
+            .polygon(rect ?? const Rect.fromLTWH(40, 40, 20, 20)),
         'rule': type == ZoneType.slow ? '限速 0.3 m/s' : '',
         'action': '停止并告警',
       }),
@@ -186,7 +157,8 @@ class LiveSafetyRepository implements SafetyRepository {
     );
     final original =
         rows.firstWhere((z) => z['id'] == zone.id)['polygon'] as List;
-    final bounds = _rect(m, original);
+    final g = MapGeometry(m);
+    final bounds = g.bounds(original);
     final corners = [
       bounds.topLeft,
       bounds.topRight,
@@ -195,13 +167,15 @@ class LiveSafetyRepository implements SafetyRepository {
     ];
     if (original.length != 4 ||
         original.any(
-          (p) => !corners.any((c) => (c - _percent(m, p)).distance < 0.0001),
+          (p) => !corners.any(
+            (c) => (c - g.percentOf(p as List)).distance < 0.0001,
+          ),
         )) {
       throw StateError('该围栏为多边形，当前编辑器仅支持矩形');
     }
     await robot.api.patch('/zones/${Uri.encodeComponent(zone.id)}', {
       'name': zone.name,
-      'polygon': _polygon(m, zone.rect),
+      'polygon': g.polygon(zone.rect),
       'rule': zone.rule,
       'scope': zone.scope,
       'schedule': zone.schedule,

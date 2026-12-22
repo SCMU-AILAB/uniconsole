@@ -11,6 +11,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 
 /// 新告警推送横幅（MobileAlerts.dc.html 顶部通知）。
 ///
@@ -108,11 +109,9 @@ class _AlertPushOverlayState extends ConsumerState<AlertPushOverlay> {
     _dismiss();
     if (v == null || !mounted) return;
     final repo = ref.read(alertRepositoryProvider);
-    if (v == 0) {
-      await repo.acknowledge(a.id);
-    } else {
-      await repo.remoteDown(a.id);
-    }
+    await ref.guard(
+      () => v == 0 ? repo.acknowledge(a.id) : repo.remoteDown(a.id),
+    );
   }
 
   @override

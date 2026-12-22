@@ -282,7 +282,7 @@ class _Landscape extends ConsumerWidget {
           top: AppSpacing.x3,
           child: _RoundStop(
             engaged: gate.estop,
-            onPressed: gate.online ? actions.toggleEstop : null,
+            onPressed: () => actions.pressEstop(context),
           ),
         ),
         Positioned(
@@ -302,11 +302,18 @@ class _Landscape extends ConsumerWidget {
                         borderRadius: BorderRadius.circular(AppRadius.group),
                       ),
                       child: Text(
-                        '已急停 · 再次点按解除',
+                        '已急停 · 点按右上角解除',
                         style: t.mobileFootnote.copyWith(
                           color: c.onAccent,
                           fontWeight: FontWeight.w600,
                         ),
+                      ),
+                    )
+                  : !gate.connected || gate.stale
+                  ? pill(
+                      child: Text(
+                        gate.connected ? '遥测中断 · 数据不是最新的' : '与服务器的连接已断开，正在重连',
+                        style: t.mobileFootnote.copyWith(color: c.hudText),
                       ),
                     )
                   : !gate.holds && gate.online

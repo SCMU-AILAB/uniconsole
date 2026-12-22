@@ -6,6 +6,7 @@ import '../../core/layout/flex_columns.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import 'maintenance_widgets.dart';
 
 /// 设备运维（Maintenance.dc.html）：批量固件升级、电池健康、远程终端、日志。
@@ -35,12 +36,13 @@ class MaintenancePage extends ConsumerWidget {
       final ids = ui.picked.isEmpty
           ? [for (final f in firmware) f.deviceId]
           : ui.picked.toList();
-      final name = await ref
-          .read(maintenanceRepositoryProvider)
-          .exportDiagnostics(ids);
-      ref
-          .read(maintenanceUiProvider.notifier)
-          .notify(BannerKind.info, '正在打包 ${ids.length} 台设备的日志与配置：$name');
+      final notifier = ref.read(maintenanceUiProvider.notifier);
+      await ref.guard(() async {
+        final file = await ref
+            .read(maintenanceRepositoryProvider)
+            .exportDiagnostics(ids);
+        notifier.notify(BannerKind.info, await describeExport(file));
+      });
     }
 
     final notice = Presence(
@@ -89,13 +91,16 @@ class MaintenancePage extends ConsumerWidget {
               trailing: const BatteryCard(),
             ),
             const SizedBox(height: AppSpacing.x4),
-            FlexColumns(
-              mainMin: 480,
-              // 设计稿 360；中文字体下标题与级别筛选并排需要 400。
-              trailingWidth: 400,
-              main: const TerminalCard(),
-              trailing: const DeviceLogCard(),
-            ),
+            if (ref.watch(maintenanceRepositoryProvider).remoteOps)
+              const FlexColumns(
+                mainMin: 480,
+                // 设计稿 360；中文字体下标题与级别筛选并排需要 400。
+                trailingWidth: 400,
+                main: TerminalCard(),
+                trailing: DeviceLogCard(),
+              )
+            else
+              const DeviceLogCard(),
           ],
         ),
       ],

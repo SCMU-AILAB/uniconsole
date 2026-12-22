@@ -8,6 +8,8 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/estop.dart';
+import '../common/notice.dart';
 import 'zone_editor.dart';
 
 /// 页面状态：选中围栏、拖动中的草稿、提示条。
@@ -73,29 +75,23 @@ class SafetyPage extends ConsumerWidget {
 
     final drill = safety.lastDrillAt;
     final status = estop
-        ? '全局急停中 · 所有设备已停止'
+        ? '全局急停中 · 所有设备的运动指令被拒绝'
         : '安全状态正常 · ${summary.zones} 个围栏生效${drill == null ? '' : ' · 上次急停演练 ${drill.month} 月 ${drill.day} 日'}';
 
     Future<void> toggleEstop() async {
+      final actions = ref.read(estopActionsProvider);
       if (!estop) {
         // 触发不需要确认：急停永远可达（§8.1）。
-        await repo.setGlobalEstop(active: true);
+        await actions.triggerGlobal();
         return;
       }
       final ok = await confirmAction(
         context,
         title: '解除全局急停？',
-        message: '设备会保持阻尼趴下，需要在各自的操控页重新站立；暂停的联调会话将恢复。',
+        message: '请先确认现场安全。设备会保持阻尼趴下，需要在各自的操控页重新站立；暂停的联调会话和任务要手动恢复。',
         confirmLabel: '解除急停',
       );
-      if (!ok) return;
-      try {
-        await repo.setGlobalEstop(active: false);
-      } on LeaseException catch (e) {
-        ref
-            .read(safetyUiProvider.notifier)
-            .notify(BannerKind.warning, e.message);
-      }
+      if (ok) await actions.releaseGlobal();
     }
 
     Future<void> runDrill() async {
@@ -106,13 +102,14 @@ class SafetyPage extends ConsumerWidget {
         confirmLabel: '开始演练',
       );
       if (!ok) return;
-      final r = await repo.runDrill();
-      ref
-          .read(safetyUiProvider.notifier)
-          .notify(
-            BannerKind.success,
-            '急停演练完成：${r.responses.length} 台在线设备均已响应，最慢 ${r.slowest.inMilliseconds} ms',
-          );
+      final ui = ref.read(safetyUiProvider.notifier);
+      await ref.read(actionRunnerProvider)(() async {
+        final r = await repo.runDrill();
+        ui.notify(
+          BannerKind.success,
+          '急停演练完成：${r.responses.length} 台在线设备均已响应，最慢 ${r.slowest.inMilliseconds} ms',
+        );
+      });
     }
 
     final estopButton = EmergencyStopButton(
@@ -173,6 +170,15 @@ class SafetyPage extends ConsumerWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             banner,
+            if (safety.zonesUnsupported.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: AppSpacing.x4),
+                child: AppBanner(
+                  kind: BannerKind.warning,
+                  message:
+                      '围栏对 ${safety.zonesUnsupported.map((id) => ref.read(deviceProvider(id))?.name ?? id).join('、')} 不生效：设备没有上报地图位置',
+                ),
+              ),
             FlexColumns(
               mainMin: 560,
               trailingWidth: 320,
@@ -236,7 +242,7 @@ class _EstopBanner extends StatelessWidget {
               ),
             ),
             Text(
-              '$online 台在线设备已进入阻尼模式，所有任务、联调会话已暂停。${canRelease ? '解除需管理者确认。' : '需要管理者解除。'}',
+              '已向 $online 台在线设备下发急停，所有任务、联调会话已暂停。${canRelease ? '' : '需要管理者解除。'}',
               style: t.body.copyWith(color: c.onAccent),
             ),
             if (at != null)
@@ -261,7 +267,11 @@ class _PolicyGroups extends ConsumerWidget {
     final p =
         ref.watch(safetyProvider).value?.policies ?? const SafetyPolicies();
     final repo = ref.read(safetyRepositoryProvider);
-    void set(SafetyPolicies next) => repo.updatePolicies(next);
+    void set(SafetyPolicies next) =>
+        ref.read(actionRunnerProvider)(() => repo.updatePolicies(next));
+    final off =
+        ref.watch(safetyProvider).value?.ineffectivePolicies ??
+        const <String>{};
 
     /// 关闭安全检测前先确认。
     Future<void> guarded(
@@ -291,6 +301,7 @@ class _PolicyGroups extends ConsumerWidget {
             '低于阈值时中止任务并返回最近充电桩',
             p.autoDock,
             (v) => set(p.copyWith(autoDock: v)),
+            unavailable: off.contains('auto_dock'),
           ),
           _PolicyRow.choice('回桩阈值', '低于 10% 时原地趴下等待救援', [
             for (final v in [10, 15, 20, 25, 30])
@@ -299,7 +310,7 @@ class _PolicyGroups extends ConsumerWidget {
                 '$v%',
                 () => set(p.copyWith(dockThreshold: v)),
               ),
-          ]),
+          ], unavailable: off.contains('dock_threshold')),
         ],
       ),
       (
@@ -349,6 +360,7 @@ class _PolicyGroups extends ConsumerWidget {
             '视觉 + 雷达检测到 1 m 内有人',
             p.stopNearPeople,
             (v) => guarded('靠近行人自动停止', v, (v) => p.copyWith(stopNearPeople: v)),
+            unavailable: off.contains('stop_near_people'),
           ),
           _PolicyRow.choice('设备间最小距离', '联调与编队时生效', [
             for (final v in [0.5, 0.8, 1.0, 1.5])
@@ -357,7 +369,7 @@ class _PolicyGroups extends ConsumerWidget {
                 '${_num(v)} m',
                 () => set(p.copyWith(minDistance: v)),
               ),
-          ]),
+          ], unavailable: off.contains('min_distance')),
         ],
       ),
       (
@@ -368,18 +380,21 @@ class _PolicyGroups extends ConsumerWidget {
             '自动尝试恢复站立并告警',
             p.fallDetection,
             (v) => guarded('跌倒检测', v, (v) => p.copyWith(fallDetection: v)),
+            unavailable: off.contains('fall_detection'),
           ),
           _PolicyRow.toggle(
             '碰撞检测',
             '关节力矩突变时停止',
             p.collisionDetection,
             (v) => guarded('碰撞检测', v, (v) => p.copyWith(collisionDetection: v)),
+            unavailable: off.contains('collision_detection'),
           ),
           _PolicyRow.toggle(
             '台阶与悬崖检测',
             '深度相机 + 雷达',
             p.cliffDetection,
             (v) => guarded('台阶与悬崖检测', v, (v) => p.copyWith(cliffDetection: v)),
+            unavailable: off.contains('cliff_detection'),
           ),
           _PolicyRow.toggle(
             '急停解除需管理者确认',
@@ -409,14 +424,26 @@ class _PolicyGroups extends ConsumerWidget {
 
 /// 一行策略：开关或下拉值。
 class _PolicyRow {
-  _PolicyRow.toggle(this.name, this.desc, bool on, ValueChanged<bool> onChanged)
-    : value = on,
-      onToggle = onChanged,
-      choices = const [];
+  _PolicyRow.toggle(
+    this.name,
+    this.desc,
+    bool on,
+    ValueChanged<bool> onChanged, {
+    this.unavailable = false,
+  }) : value = on,
+       onToggle = onChanged,
+       choices = const [];
 
-  _PolicyRow.choice(this.name, this.desc, this.choices)
-    : value = null,
-      onToggle = null;
+  _PolicyRow.choice(
+    this.name,
+    this.desc,
+    this.choices, {
+    this.unavailable = false,
+  }) : value = null,
+       onToggle = null;
+
+  /// 还没有执行逻辑：显示「未生效」并禁用，不能让人以为受到保护。
+  final bool unavailable;
 
   final String name;
   final String desc;
@@ -487,7 +514,7 @@ class _PolicyGroup extends StatelessWidget {
                               ),
                               const SizedBox(height: AppSpacing.half),
                               Text(
-                                r.desc,
+                                r.unavailable ? '未生效 · 尚未接入检测与执行' : r.desc,
                                 style: t.footnote.copyWith(
                                   color: c.secondaryLabel,
                                 ),
@@ -496,7 +523,12 @@ class _PolicyGroup extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(width: AppSpacing.x3),
-                        if (r.value != null)
+                        if (r.unavailable)
+                          Text(
+                            '未生效',
+                            style: t.subhead.copyWith(color: c.tertiaryLabel),
+                          )
+                        else if (r.value != null)
                           AppSwitch(
                             value: r.value!,
                             semanticLabel: r.name,
@@ -632,8 +664,12 @@ class ZoneDetailCard extends ConsumerWidget {
                     destructive: true,
                   );
                   if (!ok) return;
-                  await ref.read(safetyRepositoryProvider).deleteZone(z.id);
-                  ref.read(safetyUiProvider.notifier).select(null);
+                  final repo = ref.read(safetyRepositoryProvider);
+                  final ui = ref.read(safetyUiProvider.notifier);
+                  await ref.read(actionRunnerProvider)(() async {
+                    await repo.deleteZone(z.id);
+                    ui.select(null);
+                  });
                 },
               ),
             ],

@@ -204,8 +204,16 @@ void main() {
       expect((mode('行走') as dynamic).onPressed, isNull);
       expect((mode('趴下') as dynamic).onPressed, isNull);
 
-      // 再按一次空格解除。
+      // 空格只触发、不解除；解除要点按钮并确认。
       await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(container.read(estopProvider('robot-01')).value, isTrue);
+      await tester.tap(find.widgetWithText(EmergencyStopButton, '解除急停'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('解除急停？'), findsOneWidget);
+      await tester.tap(find.widgetWithText(PrimaryButton, '解除急停'));
+      await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(container.read(estopProvider('robot-01')).value, isFalse);
       await close(tester);

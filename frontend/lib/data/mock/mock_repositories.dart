@@ -149,6 +149,33 @@ class MockDeviceRepository implements DeviceRepository {
   Stream<List<Device>> watchDevices() => _devices.watch();
 
   @override
+  Future<String> addDevice(DeviceDraft draft) async {
+    if (device(draft.id) != null) throw StateError('设备 ID 已存在');
+    _events[draft.id] = MockStore(const []);
+    _devices.value = [
+      ..._devices.value,
+      Device(
+        id: draft.id,
+        name: draft.name,
+        code: draft.id.toUpperCase(),
+        model: draft.model,
+        kind: draft.kind,
+        status: DeviceStatus.offline,
+        battery: null,
+        latencyMs: null,
+        location: '',
+        currentTask: '',
+        groupId: '',
+        ownerId: '',
+        sn: '',
+        firmware: '',
+        ip: '',
+      ),
+    ];
+    return 'demo-token';
+  }
+
+  @override
   Stream<List<DeviceGroup>> watchGroups() => _groups.watch();
 
   @override
@@ -483,14 +510,17 @@ class MockRobotFleet
 
   /// [reason] 为空时是单机急停；全局急停传「全局急停」。
   @override
-  Future<void> setEstop(
+  Stream<String> watchMoveRejected() => const Stream.empty();
+
+  @override
+  Future<EstopResult> setEstop(
     String deviceId, {
     required bool active,
     String? reason,
   }) async {
     final r = _robots[deviceId];
     final store = _estop[deviceId];
-    if (r == null || store == null) return;
+    if (r == null || store == null) return const EstopResult();
     // 急停是安全操作：任何能看到设备的人都可以触发，不检查控制权（§8.1）。
     r.estop = active;
     if (active) {
@@ -509,6 +539,9 @@ class MockRobotFleet
       active ? '$who 触发$what' : '$who 解除$what',
       active ? EventTone.critical : EventTone.neutral,
     );
+    return r.online
+        ? EstopResult(confirmed: [deviceId])
+        : EstopResult(unconfirmed: [deviceId]);
   }
 
   // ---- SensorRepository ----

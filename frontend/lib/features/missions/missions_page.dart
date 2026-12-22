@@ -7,6 +7,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../../data/models/models.dart';
 import '../../data/providers.dart';
+import '../common/notice.dart';
 import 'mission_map.dart';
 import 'mission_state.dart';
 
@@ -24,7 +25,9 @@ class MissionsPage extends ConsumerWidget {
         ref.watch(scheduleProvider).value ?? const <ScheduleBlock>[];
     final ui = ref.watch(missionsUiProvider);
     final uiNotifier = ref.read(missionsUiProvider.notifier);
+    final mapId = ref.watch(activeMapIdProvider);
     final map = ref.watch(selectedMapProvider);
+    final canRemap = ref.watch(missionRepositoryProvider).canRemap;
     final size = LayoutSize.ofContext(context);
     final mobile = size.isMobile;
     // 900 宽以下工具栏放不下地图切换，改放在内容顶部。
@@ -45,9 +48,13 @@ class MissionsPage extends ConsumerWidget {
         confirmLabel: '新建',
       );
       if (name == null) return;
-      final id = await ref
-          .read(missionRepositoryProvider)
-          .addMission(name, ui.mapId);
+      String? id;
+      final ok = await ref.guard(
+        () async => id = await ref
+            .read(missionRepositoryProvider)
+            .addMission(name, mapId),
+      );
+      if (!ok) return;
       final m = ref
           .read(missionsProvider)
           .value
@@ -60,7 +67,7 @@ class MissionsPage extends ConsumerWidget {
 
     Future<void> remap() async {
       final task = missions
-          .where((m) => m.mapId == ui.mapId && m.waypoints.isEmpty)
+          .where((m) => m.mapId == mapId && m.waypoints.isEmpty)
           .firstOrNull;
       final who = task?.assignee.deviceId == null
           ? null
@@ -74,7 +81,10 @@ class MissionsPage extends ConsumerWidget {
         confirmLabel: '开始建图',
       );
       if (!ok) return;
-      await ref.read(missionRepositoryProvider).remap(ui.mapId);
+      final started = await ref.guard(
+        () => ref.read(missionRepositoryProvider).remap(mapId),
+      );
+      if (!started) return;
       uiNotifier.notify(
         BannerKind.success,
         '已开始重新建图${who == null ? '' : '（$who）'}，完成后自动更新',
@@ -84,7 +94,7 @@ class MissionsPage extends ConsumerWidget {
     final mapPicker = SegmentedControl<String>(
       semanticLabel: '地图',
       options: [for (final m in maps) SegmentOption(m.id, m.shortName)],
-      value: ui.mapId,
+      value: mapId,
       expand: mobile,
       size: mobile ? SegmentedSize.mobile : SegmentedSize.small,
       onChanged: uiNotifier.map,
@@ -100,12 +110,33 @@ class MissionsPage extends ConsumerWidget {
             ),
     );
 
+    if (maps.isEmpty) {
+      final state = ref.watch(mapsProvider);
+      return AppPage(
+        title: '地图与任务',
+        children: [
+          EmptyState(
+            title: state.isLoading
+                ? '正在加载地图…'
+                : state.hasError
+                ? '地图暂时不可用'
+                : '还没有地图',
+            message: state.hasError
+                ? errorText(state.error!)
+                : state.isLoading
+                ? null
+                : '任务、充电桩和围栏都画在地图上。目前由管理员通过接口登记地图（POST /maps）。',
+          ),
+        ],
+      );
+    }
+
     return AppPage(
       title: '地图与任务',
       subtitle: '${maps.length} 张地图 · ${missions.length} 个任务 · 今日已执行 $runs 次',
       actions: [
         if (!inlinePicker) mapPicker,
-        SecondaryButton(label: '重新建图', onPressed: remap),
+        if (canRemap) SecondaryButton(label: '重新建图', onPressed: remap),
         PrimaryButton(label: '新建任务', onPressed: newMission),
       ],
       mobileActions: [
@@ -190,9 +221,11 @@ class _WaypointCard extends ConsumerWidget {
     }
 
     final repo = ref.read(missionRepositoryProvider);
-    Future<void> update(Waypoint next) => repo.setWaypoints(m.id, [
-      for (final (j, x) in m.waypoints.indexed) j == i ? next : x,
-    ]);
+    Future<void> update(Waypoint next) => ref.guard(
+      () => repo.setWaypoints(m.id, [
+        for (final (j, x) in m.waypoints.indexed) j == i ? next : x,
+      ]),
+    );
     final meters = map.toMeters(w.position);
 
     Widget row(String label, Widget value, {bool last = false}) => Container(
@@ -303,7 +336,11 @@ class _WaypointCard extends ConsumerWidget {
                     destructive: true,
                   );
                   if (!ok) return;
-                  await repo.setWaypoints(m.id, [...m.waypoints]..removeAt(i));
+                  final done = await ref.guard(
+                    () =>
+                        repo.setWaypoints(m.id, [...m.waypoints]..removeAt(i)),
+                  );
+                  if (!done) return;
                   ref
                       .read(missionsUiProvider.notifier)
                       .point(
@@ -378,7 +415,9 @@ class _WaypointCard extends ConsumerWidget {
                     child: Text(a.name, style: t.body.copyWith(color: c.label)),
                   ),
                   Text(
-                    a.detail,
+                    repo.executesOnlySkills && a.skill == null
+                        ? '仅记录，不会执行'
+                        : a.detail,
                     style: t.footnote.copyWith(color: c.secondaryLabel),
                   ),
                   AppIconButton(
@@ -397,11 +436,31 @@ class _WaypointCard extends ConsumerWidget {
           ],
           AppMenu<int>(
             options: [
-              for (final (k, a) in _actionPresets.indexed)
-                MenuOption(k, '${a.name} · ${a.detail}'),
+              if (repo.executesOnlySkills)
+                const MenuOption(-1, '播报 · 输入要说的话')
+              else
+                for (final (k, a) in _actionPresets.indexed)
+                  MenuOption(k, '${a.name} · ${a.detail}'),
             ],
-            onSelected: (k) =>
-                update(w.copyWith(actions: [...w.actions, _actionPresets[k]])),
+            onSelected: (k) async {
+              var action = k < 0 ? null : _actionPresets[k];
+              if (action == null) {
+                final text = await promptText(
+                  context,
+                  title: '到达后播报',
+                  hint: '例如：请让一下，谢谢',
+                  confirmLabel: '添加',
+                );
+                if (text == null) return;
+                action = WaypointAction(
+                  '播报',
+                  text,
+                  skill: 'say',
+                  params: {'text': text},
+                );
+              }
+              await update(w.copyWith(actions: [...w.actions, action]));
+            },
             anchor: (context, toggle) => _AddActionButton(onTap: toggle),
           ),
         ],
@@ -503,7 +562,7 @@ class _TasksCard extends ConsumerWidget {
       final backup = a.backupDeviceId == null
           ? ''
           : '（故障时由 ${device(a.backupDeviceId)} 替补）';
-      return '${device(a.deviceId)}$backup';
+      return a.deviceId == null ? '未指定设备' : '${device(a.deviceId)}$backup';
     }
 
     String when(Mission m) =>
@@ -566,27 +625,93 @@ class _TasksCard extends ConsumerWidget {
                           m.state == MissionState.running
                               ? SecondaryButton(
                                   label: '暂停',
-                                  onPressed: () =>
-                                      repo.setState(m.id, MissionState.paused),
+                                  onPressed: () => ref.guard(
+                                    () => repo.setState(
+                                      m.id,
+                                      MissionState.paused,
+                                    ),
+                                  ),
                                 )
                               : SecondaryButton(
                                   label: '立即执行',
                                   onPressed: m.waypoints.isEmpty
                                       ? null
-                                      : () => repo.setState(
-                                          m.id,
-                                          MissionState.running,
+                                      : () => ref.guard(
+                                          () => repo.setState(
+                                            m.id,
+                                            MissionState.running,
+                                          ),
                                         ),
                                 ),
                         ],
                       ],
                     ),
+                    if (m.id == selected?.id) ...[
+                      const SizedBox(height: AppSpacing.x2),
+                      _MissionSetup(mission: m),
+                    ],
                   ],
                 ),
               ),
             ),
         ],
       ),
+    );
+  }
+}
+
+/// 选中任务的执行设备与排期。
+class _MissionSetup extends ConsumerWidget {
+  const _MissionSetup({required this.mission});
+
+  final Mission mission;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final repo = ref.read(missionRepositoryProvider);
+    final devices = ref.watch(devicesProvider).value ?? const <Device>[];
+    final m = mission;
+    return Wrap(
+      spacing: AppSpacing.x2,
+      runSpacing: AppSpacing.x2,
+      children: [
+        AppMenu<String>(
+          options: [for (final d in devices) MenuOption(d.id, d.name)],
+          selected: m.assignee.deviceId,
+          onSelected: (id) => ref.guard(
+            () => repo.configure(
+              m.id,
+              assignee: MissionAssignee(
+                deviceId: id,
+                backupDeviceId: m.assignee.backupDeviceId == id
+                    ? null
+                    : m.assignee.backupDeviceId,
+              ),
+            ),
+          ),
+          anchor: (context, toggle) => SecondaryButton(
+            label: '执行设备',
+            trailingIcon: AppIcons.chevronDown,
+            onPressed: toggle,
+          ),
+        ),
+        SecondaryButton(
+          label: '排期',
+          onPressed: () async {
+            final text = await promptText(
+              context,
+              title: '「${m.name}」的排期',
+              message: '写明日期和时刻，如「每天 09:00、14:00」「工作日 08:30」。识别不出时刻的任务只能手动执行。',
+              hint: '每天 09:00',
+              confirmLabel: '保存',
+              initial: m.schedule,
+              required: false,
+            );
+            if (text == null) return;
+            await ref.guard(() => repo.configure(m.id, schedule: text));
+          },
+        ),
+      ],
     );
   }
 }

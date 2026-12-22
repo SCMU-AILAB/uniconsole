@@ -120,6 +120,8 @@ class SafetyState {
     this.estopAt,
     this.lastDrillAt,
     this.policies = const SafetyPolicies(),
+    this.ineffectivePolicies = const {},
+    this.zonesUnsupported = const [],
   });
 
   final bool globalEstop;
@@ -129,6 +131,12 @@ class SafetyState {
   final DateTime? estopAt;
   final DateTime? lastDrillAt;
   final SafetyPolicies policies;
+
+  /// 能保存、但服务端和机器人都还没有执行逻辑的策略（API 字段名），界面标明「未生效」。
+  final Set<String> ineffectivePolicies;
+
+  /// 不上报地图位置、围栏对其不生效的在线设备。
+  final List<String> zonesUnsupported;
 
   SafetyState copyWith({
     bool? globalEstop,
@@ -142,6 +150,8 @@ class SafetyState {
     estopAt: estopAt ?? this.estopAt,
     lastDrillAt: lastDrillAt ?? this.lastDrillAt,
     policies: policies ?? this.policies,
+    ineffectivePolicies: ineffectivePolicies,
+    zonesUnsupported: zonesUnsupported,
   );
 }
 
@@ -224,6 +234,7 @@ class SiteMap {
     this.chargers = const [],
     this.resolutionCm = 5,
     this.updatedAt,
+    this.origin,
   }) : shortName = shortName ?? name;
 
   final String id;
@@ -250,21 +261,44 @@ class SiteMap {
   /// 最近一次建图时间。
   final DateTime? updatedAt;
 
+  /// 地图左下角在机器人坐标系里的位置（米，y 向上）；演示地图为 null，按左上原点显示。
+  final Offset? origin;
+
   /// 百分比坐标换算成米。
-  Offset toMeters(Offset percent) =>
-      Offset(percent.dx / 100 * widthMeters, percent.dy / 100 * heightMeters);
+  Offset toMeters(Offset percent) {
+    final x = percent.dx / 100 * widthMeters;
+    final y = percent.dy / 100 * heightMeters;
+    final o = origin;
+    return o == null ? Offset(x, y) : Offset(o.dx + x, o.dy + heightMeters - y);
+  }
+
+  Offset fromMeters(Offset m) {
+    final o = origin;
+    return o == null
+        ? Offset(m.dx / widthMeters * 100, m.dy / heightMeters * 100)
+        : Offset(
+            (m.dx - o.dx) / widthMeters * 100,
+            100 - (m.dy - o.dy) / heightMeters * 100,
+          );
+  }
 
   /// 两点间的实际距离（m）。
   double distance(Offset a, Offset b) => (toMeters(a) - toMeters(b)).distance;
 
-  SiteMap copyWith({List<Offset>? chargers, DateTime? updatedAt}) => SiteMap(
+  SiteMap copyWith({
+    List<Offset>? chargers,
+    DateTime? updatedAt,
+    Map<String, Offset>? devicePositions,
+    Map<String, double>? deviceHeadings,
+  }) => SiteMap(
     id: id,
     name: name,
     shortName: shortName,
     widthMeters: widthMeters,
     heightMeters: heightMeters,
-    devicePositions: devicePositions,
-    deviceHeadings: deviceHeadings,
+    devicePositions: devicePositions ?? this.devicePositions,
+    deviceHeadings: deviceHeadings ?? this.deviceHeadings,
+    origin: origin,
     areas: areas,
     chargers: chargers ?? this.chargers,
     resolutionCm: resolutionCm,
@@ -291,6 +325,24 @@ class MapArea {
 
   /// 只画墙体（外墙），不填充。
   final bool outline;
+}
+
+/// 急停 / 解除的结果。没有确认的设备（离线、超时）不能当作已经停下。
+@immutable
+class EstopResult {
+  const EstopResult({
+    this.confirmed = const [],
+    this.unconfirmed = const [],
+    this.stillStopped = const [],
+  });
+
+  final List<String> confirmed;
+  final List<String> unconfirmed;
+
+  /// 解除全局急停后，仍处于单机急停的设备。
+  final List<String> stillStopped;
+
+  bool get allConfirmed => unconfirmed.isEmpty;
 }
 
 /// 急停演练结果：各设备从下发到确认停止的耗时。

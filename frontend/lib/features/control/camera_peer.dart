@@ -8,6 +8,9 @@ abstract class CameraPeer {
   void Function(Map<String, dynamic>)? onCandidate;
   void Function()? onFrame;
   void Function(String)? onFailure;
+
+  /// 画面停止更新 / 恢复更新。
+  void Function(bool)? onStall;
   RTCVideoRenderer? get renderer;
   Future<void> initialize(List<Map<String, dynamic>> iceServers);
   Future<String> offer();
@@ -84,7 +87,7 @@ class FlutterCameraPeer extends CameraPeer {
       init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
     );
     _frameWatch = Timer.periodic(
-      const Duration(seconds: 3),
+      const Duration(seconds: 1),
       (_) => _checkFrames(),
     );
   }
@@ -101,10 +104,15 @@ class FlutterCameraPeer extends CameraPeer {
         if (_decoded != count.toInt()) {
           _decoded = count.toInt();
           _lastFrame = DateTime.now();
+          onStall?.call(false);
         } else if (_lastFrame != null &&
             DateTime.now().difference(_lastFrame!) >
                 const Duration(seconds: 12)) {
           onFailure?.call('视频画面已中断，请重试');
+        } else if (_lastFrame != null &&
+            DateTime.now().difference(_lastFrame!) >=
+                const Duration(seconds: 2)) {
+          onStall?.call(true);
         }
       }
     } catch (_) {
@@ -167,6 +175,7 @@ class FlutterCameraPeer extends CameraPeer {
     onCandidate = null;
     onFrame = null;
     onFailure = null;
+    onStall = null;
     await _trackWork;
     // Attempt all releases even when the native connection has already failed.
     Future<void> release(Future<void> Function() action) async {

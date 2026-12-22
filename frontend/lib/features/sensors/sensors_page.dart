@@ -721,8 +721,8 @@ class _FootForces extends StatelessWidget {
             tm == null
                 ? '—'
                 : moving
-                ? '步态相位：对角小跑 · 2.1 Hz'
-                : '步态相位：静止站立',
+                ? '运动中'
+                : '静止',
             style: t.footnote.copyWith(color: c.secondaryLabel),
           ),
         ],
