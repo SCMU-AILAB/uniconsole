@@ -47,14 +47,14 @@ pub fn issue_token(
     Ok(jsonwebtoken::encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes())?,
     )?)
 }
 
 pub fn verify_token(secret: &str, token: &str) -> Option<Claims> {
     jsonwebtoken::decode::<Claims>(
         token,
-        &DecodingKey::from_secret(secret.as_bytes()),
+        &DecodingKey::from_secret(secret.as_bytes()).ok()?,
         &Validation::new(Algorithm::HS256),
     )
     .ok()

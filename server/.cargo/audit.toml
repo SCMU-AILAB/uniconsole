@@ -1,0 +1,7 @@
+# cargo audit 的例外清单。每一条都要写明理由，条件变化后及时删除。
+[advisories]
+ignore = [
+    # libsqlite3-sys：只因 sqlx 的可选依赖出现在 Cargo.lock 里，没有编译进程序（只启用了 postgres）。
+    # sqlx 升级到 libsqlite3-sys >= 0.39 后删除；若启用 sqlite 特性也必须删除。
+    "RUSTSEC-2026-0459",
+]
